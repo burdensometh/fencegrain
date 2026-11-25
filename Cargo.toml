@@ -1,0 +1,12 @@
+[package]
+name = "fencegrain"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.91"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "fencegrain"
+path = "src/main.rs"

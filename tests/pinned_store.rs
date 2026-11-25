@@ -1,0 +1,132 @@
+mod support;
+
+use fencegrain::{Batch, Deadline, Engine, Mutation, Options};
+use support::{at, key, put, tenant, Scratch};
+
+#[test]
+fn snapshot_time_and_generation_survive_ttl_rewrites_while_open() {
+    let root = Scratch::new("cut");
+    let store = Engine::open(root.path(), Options::default()).unwrap();
+    let org = tenant("acme");
+    let other = tenant("acme2");
+
+    store.advance(at(10)).unwrap();
+    put(&store, &org, "permit", b"old".to_vec(), Deadline::At(at(100)));
+    let (older, cut) = store.snapshot(org.clone()).unwrap();
+    assert_eq!((cut.generation.number(), cut.moment.ticks()), (1, 10));
+
+    store.advance(at(20)).unwrap();
+    put(&store, &org, "permit", b"new".to_vec(), Deadline::At(at(30)));
+    put(&store, &other, "permit", b"island".to_vec(), Deadline::Never);
+    let (middle, middle_view) = store.snapshot_at_observation(org.clone(), at(29)).unwrap();
+    assert_eq!(middle_view.moment, at(29));
+
+    let (view, current) = store.get_at_observation(&org, &key("permit"), at(30)).unwrap();
+    assert_eq!(view.moment, at(30));
+    assert!(current.is_none(), "expiry must cover the previous live value");
+    assert_eq!(store.advance(at(2)).unwrap().moment, at(30));
+    let (expired, _) = store.snapshot(org.clone()).unwrap();
+    let differences = store.compare(middle, expired, "", None, 4).unwrap();
+    assert_eq!(differences.changes.len(), 1);
+    assert_eq!(differences.changes[0].kind(), "REMOVED");
+
+    store.compact().unwrap();
+    let read = |id| store.snapshot_get(id, &key("permit")).unwrap().1;
+    assert_eq!(&*read(older).unwrap().value, b"old");
+    assert_eq!(&*read(middle).unwrap().value, b"new");
+    assert!(read(expired).is_none());
+    assert_eq!(&*store.get(&other, &key("permit")).unwrap().1.unwrap().value, b"island");
+    drop(store);
+
+    let reopened = Engine::open(root.path(), Options::default()).unwrap();
+    assert!(reopened.get(&org, &key("permit")).unwrap().1.is_none());
+    assert_eq!(reopened.advance(at(1)).unwrap().moment, at(30));
+    assert!(reopened.snapshot_get(expired, &key("permit")).is_err());
+}
+
+#[test]
+fn compaction_reclaims_file_bytes_with_a_pin_and_more_after_release() {
+    let root = Scratch::new("size");
+    let store = Engine::open(root.path(), Options {
+        segment_target_bytes: 64 * 1024,
+        ..Options::default()
+    }).unwrap();
+    let org = tenant("alpha");
+    let beta = tenant("beta");
+    let chunk = 128 * 1024;
+
+    store.advance(at(3)).unwrap();
+    put(&store, &org, "live", vec![1; chunk], Deadline::At(at(18)));
+    put(&store, &beta, "live", vec![2; 1200], Deadline::Never);
+    store.flush().unwrap();
+    let (reader, _) = store.snapshot(org.clone()).unwrap();
+
+    for revision in 2..=9 {
+        put(&store, &org, "live", vec![revision; chunk], Deadline::At(at(19)));
+    }
+    store.flush().unwrap();
+    let old_runs = store.checkpoint_info().unwrap();
+    assert_eq!(old_runs.runs.len(), 2);
+    let old_bytes = disk_table_bytes(root.path());
+    assert_eq!(old_bytes, store.disk_report().unwrap().table_bytes);
+
+    let schedule = store.expiry_schedule(&org, "", at(22), 2).unwrap();
+    assert_eq!(schedule.buckets.values().map(|bucket| bucket.keys).sum::<u64>(), 1);
+    store.advance(at(19)).unwrap();
+    let report = store.compact().unwrap();
+    let pinned_bytes = disk_table_bytes(root.path());
+    assert_eq!(pinned_bytes, report.physical_after.table_bytes);
+    assert!(old_bytes - pinned_bytes >= 7 * chunk as u64);
+    assert_eq!(
+        store.snapshot_get(reader, &key("live")).unwrap().1.unwrap().value.as_ref(),
+        vec![1; chunk].as_slice(),
+    );
+    assert!(store.get(&org, &key("live")).unwrap().1.is_none());
+    assert!(store.release(reader).unwrap());
+    let report = store.compact().unwrap();
+    assert!(pinned_bytes - disk_table_bytes(root.path()) >= chunk as u64);
+    assert!(report.reclaimed_bytes() > 0);
+    let usage = store.tenant_usage(&org).unwrap();
+    assert_eq!(usage.resident_value_bytes, 0);
+    assert_eq!(store.get(&beta, &key("live")).unwrap().1.unwrap().value.len(), 1200);
+}
+
+fn disk_table_bytes(root: &std::path::Path) -> u64 {
+    std::fs::read_dir(root).unwrap()
+        .map(|entry| entry.unwrap())
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("table-"))
+        .map(|entry| entry.metadata().unwrap().len())
+        .sum()
+}
+
+#[test]
+fn pinned_range_resumes_in_byte_order_with_concurrent_changes() {
+    let root = Scratch::new("range");
+    let store = Engine::open(root.path(), Options::default()).unwrap();
+    let org = tenant("alpha");
+    let other = tenant("alpha-other");
+    store.advance(at(1)).unwrap();
+    for name in ["café/a", "café/é", "café/z", "cafe", "caféx/a"] {
+        put(&store, &org, name, b"test".to_vec(), Deadline::Never);
+    }
+    put(&store, &other, "café/b", b"tenant".to_vec(), Deadline::Never);
+
+    let (pin, _) = store.snapshot(org.clone()).unwrap();
+    let first = store.snapshot_scan(pin, "café/", None, 1).unwrap();
+    assert_eq!(first.rows[0].key.as_str(), "café/a");
+
+    let mut batch = Batch::new(org.clone());
+    batch.add(Mutation::delete(key("café/z"))).unwrap();
+    batch.add(Mutation::put(key("café/b"), b"late".to_vec(), Deadline::Never).unwrap()).unwrap();
+    let generation = store.commit(batch).unwrap();
+    store.flush().unwrap();
+    store.compact().unwrap();
+
+    let older = store.snapshot_scan(pin, "café/", first.next.as_ref(), 8).unwrap();
+    let actual: Vec<_> = older.rows.iter().map(|row| row.key.as_str()).collect();
+    assert_eq!(actual, ["café/z", "café/é"]);
+    let latest = store.scan(&org, "café/", None, 8).unwrap();
+    let actual: Vec<_> = latest.rows.iter().map(|row| row.key.as_str()).collect();
+    assert_eq!(actual, ["café/a", "café/b", "café/é"]);
+    assert_eq!(latest.rows[1].generation, generation);
+}

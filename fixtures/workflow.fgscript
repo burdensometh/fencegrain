@@ -1,0 +1,15 @@
+# Fixed clock and generation during an expiry rewrite
+ADVANCE 10
+BEGIN atlas
+SET flag 25 7631
+SET guard - 6f6b
+COMMIT
+SNAP atlas
+PUT atlas flag 20 7632
+ADVANCE 20
+GET atlas flag
+SGET 1 flag
+PUT tundra flag - 6f74686572
+GET tundra flag
+DROP 1
+QUIT
