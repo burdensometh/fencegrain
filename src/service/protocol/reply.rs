@@ -220,6 +220,17 @@ fn write_reclaim<W: Write>(output: &mut W, report: &ReclaimReport, preview: bool
             report.published_epoch
         )?;
     }
+    write!(
+        output,
+        " segments_total={} segments_reused={} segments_rewritten={} segments_written={} \
+         bytes_reused={} bytes_written={}",
+        report.segments_total,
+        report.segments_reused,
+        report.segments_rewritten,
+        report.segments_written,
+        report.bytes_reused,
+        report.bytes_written,
+    )?;
     writeln!(output)
 }
 

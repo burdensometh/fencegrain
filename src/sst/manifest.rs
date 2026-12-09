@@ -38,35 +38,39 @@ impl Manifest {
         if self.epoch == 0 || self.segments.len() > MAX_SEGMENTS {
             return Err(Error::input("invalid manifest epoch or segment count"));
         }
+        // A manifest is an ordered restoration stream.  Two consecutive segments
+        // are safely ordered when either their row-position intervals are
+        // strictly disjoint (a sorted run's parts, including inline replacements
+        // that occupy the same key interval), or the newer segment's generations
+        // are all above every generation seen so far (a new generation band, as
+        // produced by flushes and by the trailing tail of a compaction).
+        // Segment-preserving compaction may interleave verbatim old segments
+        // (still carrying their original epoch/part ids) with freshly written
+        // replacements, so epoch monotonicity alone is no longer required.
+        let mut seen_ids = std::collections::BTreeSet::new();
         let mut previous: Option<&SegmentMeta> = None;
-        let mut finished_runs_max = Generation::ZERO;
-        let mut current_run_max = Generation::ZERO;
+        let mut max_generation_seen = Generation::ZERO;
         let mut total_bytes = 0u64;
         let mut total_rows = 0u64;
         for segment in &self.segments {
             if segment.id.epoch > self.epoch || segment.stats.max_generation > self.progress.generation {
                 return Err(Error::input("segment exceeds manifest bounds"));
             }
+            if !seen_ids.insert(segment.id) {
+                return Err(Error::input("duplicate segment identity in manifest"));
+            }
 
             if let Some(last) = previous {
-                if segment.id.epoch == last.id.epoch {
-                    if segment.id.part != last.id.part + 1 || segment.stats.first <= last.stats.last {
-                        return Err(Error::input("overlapping or discontinuous parts of one sorted run"));
-                    }
-                } else {
-                    if segment.id.epoch < last.id.epoch || segment.id.part != 0 {
-                        return Err(Error::input("manifest runs are unsorted"));
-                    }
-                    finished_runs_max = current_run_max;
+                let interval_chain = last.stats.last < segment.stats.first;
+                let generation_band = segment.stats.min_generation > max_generation_seen;
+                if !interval_chain && !generation_band {
+                    return Err(Error::input(
+                        "manifest segment order cannot be restored in generation order",
+                    ));
                 }
-            } else if segment.id.part != 0 {
-                return Err(Error::input("first part of a manifest run must be zero"));
-            }
-            if segment.stats.min_generation <= finished_runs_max {
-                return Err(Error::input("generation ranges overlap across sorted runs"));
             }
 
-            current_run_max = current_run_max.max(segment.stats.max_generation);
+            max_generation_seen = max_generation_seen.max(segment.stats.max_generation);
             total_bytes = total_bytes
                 .checked_add(segment.physical_bytes)
                 .ok_or_else(|| Error::limit("manifest bytes exceed integer range"))?;

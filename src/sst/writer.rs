@@ -93,6 +93,7 @@ impl SegmentWriter {
 pub(crate) fn write_run<'a>(
     root: &Path,
     epoch: u64,
+    start_part: u32,
     target_bytes: usize,
     maximum_parts: usize,
     rows: impl Iterator<Item = (&'a Tenant, &'a Key, &'a Version)>,
@@ -115,7 +116,7 @@ pub(crate) fn write_run<'a>(
             }
             let id = SegmentId {
                 epoch,
-                part: completed.len() as u32,
+                part: start_part.saturating_add(completed.len() as u32),
             };
             writer = Some(SegmentWriter::open(root, id)?);
         }
@@ -129,4 +130,27 @@ pub(crate) fn write_run<'a>(
         sync_dir(root)?;
     }
     Ok(completed)
+}
+
+/// Exact encoded size of one segment holding `rows` (header frame plus row
+/// frames plus footer frame), without touching the filesystem.  Used by PREVIEW
+/// to estimate the bytes a segment-preserving compaction would write.
+pub(crate) fn measure_rows_bytes<'a>(
+    rows: impl Iterator<Item = (&'a Tenant, &'a Key, &'a Version)>,
+) -> Result<u64> {
+    let mut stats: Option<TableStats> = None;
+    let mut row_bytes = 0u64;
+    for (tenant, key, version) in rows {
+        let frame = encode_row(tenant, key, version)?;
+        row_bytes = row_bytes.saturating_add(frame.len() as u64);
+        if let Some(current) = &mut stats {
+            current.append(tenant, key, version)?;
+        } else {
+            stats = Some(TableStats::start(tenant, key, version));
+        }
+    }
+    let stats = stats.ok_or_else(|| Error::input("cannot measure an empty segment"))?;
+    let header = encode_header(SegmentId { epoch: 0, part: 0 })?;
+    let footer = encode_footer(&stats)?;
+    Ok(header.len() as u64 + row_bytes + footer.len() as u64)
 }

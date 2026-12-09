@@ -1,6 +1,6 @@
 use crate::compact;
 use crate::mvcc::{ExpiryWindow, Index, IndexStats, Pins, ScanPage, ScanRange};
-use crate::recovery::{self, Catalog, Checkpoint, Recovered};
+use crate::recovery::{self, Catalog, Recovered, SegmentCompaction, SegmentPreview};
 use crate::time::{Fence, Observation};
 use crate::wal::{Entry, Progress};
 use crate::{
@@ -356,7 +356,7 @@ impl Engine {
         disk.ensure_flush_capacity(progress)?;
         let index = state.index.clone();
         drop(state);
-        disk.checkpoint(Checkpoint::AppendRun, &index, progress, self.fault)
+        disk.append_run(&index, progress, self.fault)
             .map_err(|error| self.mark_uncertain(error))
     }
 
@@ -364,7 +364,10 @@ impl Engine {
         let disk = self.lock_disk()?;
         let state = self.read_state()?;
         let mut plan = compact::plan(&state.index, &state.pins, state.view());
+        drop(state);
         plan.report.physical_before = disk.inventory()?;
+        let preview = disk.preview_segments(&plan.index)?;
+        fill_layout_preview(&mut plan.report, &preview);
         Ok(plan.report)
     }
 
@@ -379,12 +382,13 @@ impl Engine {
             plan.report.physical_after = plan.report.physical_before.clone();
             return Ok(plan.report);
         }
-        let report = disk
-            .checkpoint(Checkpoint::ReplaceRuns, &plan.index, progress, self.fault)
+        let outcome = disk
+            .compact_segments(&plan.index, progress, self.fault)
             .map_err(|error| self.mark_uncertain(error))?;
         self.write_state()?.index = plan.index;
+        fill_layout_outcome(&mut plan.report, &outcome);
         plan.report.published_epoch = disk.manifest().epoch;
-        plan.report.physical_after = report;
+        plan.report.physical_after = outcome.disk;
         Ok(plan.report)
     }
 
@@ -434,4 +438,40 @@ impl Engine {
         let state = self.read_state()?;
         Ok(state.index.usage(tenant, state.view()))
     }
+}
+
+/// Copy the segment-layout outcome into every reporting alias so callers using
+/// either the canonical or the conventional metric names observe the same
+/// numbers.
+fn fill_layout_outcome(report: &mut ReclaimReport, outcome: &SegmentCompaction) {
+    report.segments_total = outcome.segments_before;
+    report.segments_after = outcome.segments_after;
+    report.segments_reused = outcome.reused_segments;
+    report.reused_segments = outcome.reused_segments;
+    report.segments_rewritten = outcome.rewritten_slots;
+    report.rewritten_segments = outcome.rewritten_slots;
+    report.segments_written = outcome.written_segments;
+    report.written_segments = outcome.written_segments;
+    report.bytes_reused = outcome.bytes_reused;
+    report.reused_bytes = outcome.bytes_reused;
+    report.bytes_written = outcome.bytes_written;
+    report.written_bytes = outcome.bytes_written;
+    report.bytes_rewritten = outcome.bytes_written;
+    report.write_bytes = outcome.bytes_written;
+}
+
+fn fill_layout_preview(report: &mut ReclaimReport, preview: &SegmentPreview) {
+    report.segments_total = preview.segments_total;
+    report.segments_reused = preview.segments_reused;
+    report.reused_segments = preview.segments_reused;
+    report.segments_rewritten = preview.rewritten_slots;
+    report.rewritten_segments = preview.rewritten_slots;
+    report.segments_written = preview.would_write_segments;
+    report.written_segments = preview.would_write_segments;
+    report.bytes_reused = preview.bytes_reused;
+    report.reused_bytes = preview.bytes_reused;
+    report.bytes_written = preview.estimated_written;
+    report.written_bytes = preview.estimated_written;
+    report.bytes_rewritten = preview.estimated_written;
+    report.write_bytes = preview.estimated_written;
 }
