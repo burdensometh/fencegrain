@@ -40,6 +40,12 @@ impl Session {
                 .map(Reply::Page),
             Command::Snapshot(tenant) => self.pin(tenant, None),
             Command::ObserveSnapshot(tenant, observed) => self.pin(tenant, Some(observed)),
+            Command::Reserve(tenant, at) => {
+                self.check_pin_capacity()?;
+                let (id, view) = self.engine.reserve(tenant, at)?;
+                self.pins.insert(id);
+                Ok(Reply::Pinned(id, view))
+            }
             Command::SnapshotGet(id, key) => {
                 self.check_pin(id)?;
                 let (view, row) = self.engine.snapshot_get(id, &key)?;
@@ -65,6 +71,12 @@ impl Session {
             Command::Release(id) => {
                 self.check_pin(id)?;
                 self.engine.release(id)?;
+                self.pins.remove(&id);
+                Ok(Reply::Released)
+            }
+            Command::Cancel(id) => {
+                self.check_pin(id)?;
+                self.engine.expire(id)?;
                 self.pins.remove(&id);
                 Ok(Reply::Released)
             }
@@ -100,10 +112,15 @@ impl Session {
         Ok(())
     }
 
-    fn pin(&mut self, tenant: Tenant, observed: Option<Moment>) -> Result<Reply> {
+    fn check_pin_capacity(&self) -> Result<()> {
         if self.pins.len() == MAX_SESSION_PINS {
             return Err(Error::limit("too many snapshots on this connection"));
         }
+        Ok(())
+    }
+
+    fn pin(&mut self, tenant: Tenant, observed: Option<Moment>) -> Result<Reply> {
+        self.check_pin_capacity()?;
         let (id, view) = match observed {
             Some(moment) => self.engine.snapshot_at_observation(tenant, moment)?,
             None => self.engine.snapshot(tenant)?,

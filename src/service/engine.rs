@@ -227,6 +227,45 @@ impl Engine {
         Ok((id, view))
     }
 
+    /// Reserve a view at a future logical time without advancing the clock.
+    ///
+    /// The committed generation is frozen at its current value, so commits that
+    /// land while the view waits stay outside its coordinate. The pinned moment
+    /// is the agreed future time, and reads through the handle only become
+    /// usable once the durable logical clock has reached it. Nothing here
+    /// appends to the WAL, so ordinary reads keep their current time.
+    pub fn reserve(&self, tenant: Tenant, at: Moment) -> Result<(SnapshotId, View)> {
+        let mut state = self.write_state()?;
+        let durable = state.progress.moment;
+        if at <= durable {
+            return Err(Error::input(format!(
+                "reserved view time {at} must be later than current time {durable}"
+            )));
+        }
+        let view = View {
+            generation: state.progress.generation,
+            moment: at,
+        };
+        let id = state.pins.create(tenant, view)?;
+        Ok((id, view))
+    }
+
+    /// Look up a pin and enforce that a deferred view has reached its moment.
+    ///
+    /// Ordinary pins always carry a moment at or below the durable clock, so
+    /// this only refuses a reserved view whose agreed time has not arrived. A
+    /// later clock advance makes the view usable; its coordinate stays fixed.
+    fn ready_pin<'a>(&self, state: &'a State, id: SnapshotId) -> Result<(&'a Tenant, View)> {
+        let (tenant, view) = state.pins.lookup(id)?;
+        if view.moment > state.progress.moment {
+            return Err(Error::Conflict(format!(
+                "reserved view time {} has not been reached (current time {})",
+                view.moment, state.progress.moment
+            )));
+        }
+        Ok((tenant, view))
+    }
+
     pub fn get_at_observation(
         &self,
         tenant: &Tenant,
@@ -250,7 +289,7 @@ impl Engine {
 
     pub fn snapshot_get(&self, id: SnapshotId, key: &Key) -> Result<(View, Option<ReadRow>)> {
         let state = self.read_state()?;
-        let (tenant, view) = state.pins.lookup(id)?;
+        let (tenant, view) = self.ready_pin(&state, id)?;
         Ok((view, state.index.get(tenant, key, view)))
     }
 
@@ -263,7 +302,7 @@ impl Engine {
     ) -> Result<Page> {
         let range = ScanRange::new(prefix, after, limit)?;
         let state = self.read_state()?;
-        let (tenant, view) = state.pins.lookup(id)?;
+        let (tenant, view) = self.ready_pin(&state, id)?;
         Ok(Page::at(view, state.index.scan(tenant, range, view)))
     }
 
@@ -272,6 +311,20 @@ impl Engine {
             .state
             .write()
             .map_err(|_| Error::Unavailable("cannot release stored snapshot".into()))?;
+        Ok(state.pins.release(id))
+    }
+
+    /// Retire a reserved view before its moment arrives.
+    ///
+    /// The handle becomes missing immediately and stays missing, even if the
+    /// clock later reaches the agreed time, so an abandoned reservation cannot
+    /// be resumed. Retiring a pin that was never deferred is an ordinary
+    /// release, which keeps callers that do not track pin kind honest.
+    pub fn expire(&self, id: SnapshotId) -> Result<bool> {
+        let mut state = self
+            .state
+            .write()
+            .map_err(|_| Error::Unavailable("cannot expire stored snapshot".into()))?;
         Ok(state.pins.release(id))
     }
 
@@ -285,8 +338,8 @@ impl Engine {
     ) -> Result<Comparison> {
         let range = ScanRange::new(prefix, continuation, limit)?;
         let state = self.read_state()?;
-        let (tenant, first) = state.pins.lookup(before)?;
-        let (other, second) = state.pins.lookup(after)?;
+        let (tenant, first) = self.ready_pin(&state, before)?;
+        let (other, second) = self.ready_pin(&state, after)?;
         if tenant != other {
             return Err(Error::Conflict("comparison requires two snapshots of the same tenant".into()));
         }

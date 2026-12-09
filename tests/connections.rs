@@ -50,3 +50,35 @@ fn bundled_tcp_client_handles_multiline_and_keeps_stream_aligned() {
     assert!(output.contains("RUN SEGMENT table-"));
     assert!(output.ends_with("OK PONG\nOK BYE\n"));
 }
+
+#[test]
+fn reserved_wire_view_waits_for_time_and_cancels_without_touching_ordinary_reads() {
+    let root = Scratch::new("reserve-wire");
+    let server = Server::start(root.path());
+    let mut reader = server.client();
+    let mut writer = server.client();
+
+    assert_eq!(writer.request("ADVANCE 12"), "OK CLOCK 0 12");
+    assert_eq!(writer.request("PUT rent a - 61"), "OK COMMIT 1");
+    assert_eq!(reader.request("RESERVE rent 20"), "OK SNAP 1 1 20");
+    // Reserving did not move the announced clock for ordinary reads.
+    assert_eq!(reader.request("GET rent a"), "OK READ 1 12 1 12 - 61");
+    // The view is not readable until the agreed time.
+    assert!(reader.request("SGET 1 a").starts_with("ERR CONFLICT "));
+
+    assert_eq!(writer.request("ADVANCE 20"), "OK CLOCK 1 20");
+    assert_eq!(writer.request("PUT rent a - 62"), "OK COMMIT 2");
+    // The reserved view keeps generation 1's value at time 20; the ordinary
+    // read at the same time sees the later commit.
+    assert_eq!(reader.request("SGET 1 a"), "OK READ 1 20 1 12 - 61");
+    assert_eq!(writer.request("GET rent a"), "OK READ 2 20 2 20 - 62");
+
+    // Cancel a second reservation before its time and it stays unusable.
+    assert_eq!(reader.request("RESERVE rent 30"), "OK SNAP 2 2 30");
+    assert_eq!(reader.request("CANCEL 2"), "OK DROPPED");
+    assert!(reader.request("SGET 2 a").starts_with("ERR MISSING "));
+    assert_eq!(writer.request("ADVANCE 30"), "OK CLOCK 2 30");
+    assert!(reader.request("SGET 2 a").starts_with("ERR MISSING "));
+    // The earlier view is still usable and still fixed at time 20.
+    assert_eq!(reader.request("SGET 1 a"), "OK READ 1 20 1 12 - 61");
+}
