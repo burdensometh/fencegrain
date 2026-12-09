@@ -57,7 +57,11 @@ pub(crate) fn at(ticks: u64) -> Moment {
 pub(crate) fn put(engine: &Engine, owner: &Tenant, name: &str, value: Vec<u8>, deadline: Deadline) {
     let mut batch = Batch::new(owner.clone());
     batch.add(Mutation::put(key(name), value, deadline).unwrap()).unwrap();
-    engine.commit(batch).unwrap();
+    engine.commit(&batch).unwrap();
+}
+
+pub(crate) fn put_mutation(name: &str, value: Vec<u8>, deadline: Deadline) -> Mutation {
+    Mutation::put(key(name), value, deadline).unwrap()
 }
 
 pub(crate) fn binary() -> Command {

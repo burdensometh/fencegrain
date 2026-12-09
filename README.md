@@ -28,6 +28,7 @@ Commands and replies are UTF-8 line records. Operation names are uppercase. Blan
 | Command | Effect |
 | --- | --- |
 | `BEGIN tenant`, `SET key deadline hex`, `DELETE key`, `COMMIT` | Stage one tenant batch and commit it. A duplicate key errors without replacing the staged mutation. An invalid stage leaves the current batch available. |
+| `GUARD key generation` | Attach a commit-time version predicate to the open batch. `generation 0` requires the key to be absent; a positive generation must be the visible head at commit. A duplicate guard is rejected. |
 | `ABORT` | Discard the pending batch. |
 | `PUT tenant key deadline hex`, `DEL tenant key` | Commit a single mutation. |
 | `ADVANCE sample` | Durably advance the global logical clock when the sample is greater. The reply gives generation and effective time. |
@@ -46,6 +47,12 @@ Commands and replies are UTF-8 line records. Operation names are uppercase. Blan
 `OK READ` gives view generation and time, version generation and commit time, absolute deadline, and value. A miss uses `OK ABSENT` and both view coordinates. A scan header gives generation, time, row count, continuation and examined key count, followed by that many `ROW` records. The continuation is exclusive. Read pages have a 512-row and 4 MiB payload ceiling. The `DIFF`, `EXPIRY`, `FILES`, and `RUNS` header counts are the number of following lines. The bundled TCP client handles these boundaries.
 
 Deadlines are absolute logical ticks. A value is absent at its exact deadline. After selecting the latest generation at or before the view, expiry or deletion masks all earlier generations of that key. Clock samples below the waterline leave the effective time at the waterline. WAL sequence numbers order clock records and transactions. Transaction generations advance only for committed batches.
+
+### Guarded batches
+
+A batch may carry up to 512 `GUARD` predicates alongside its mutations. Each predicate witnesses a key as it was read before the batch was prepared: a positive generation pins the visible version, while generation `0` pins an absent key. Predicates are evaluated only at `COMMIT`, against the current cut, inside the single serialized durable-writer critical section. A rewrite by another connection, a deletion, or an expiry caused purely by clock advance all change the visible head and reject the batch with `ERR CONFLICT`; two batches that raced on the same witnessed version therefore cannot both commit. Guards are scoped to the batch tenant and may reference keys that the same batch also mutates.
+
+Evaluation happens before any WAL append. A rejected guarded batch writes no log frame, spends no LSN or transaction generation, and leaves nothing for recovery to replay; after a reopen no row or other trace of it exists. The rejected batch, including its predicates and staged mutations, stays open on the connection so the worker can re-read the keys and retry with fresh guards. Predicates are an optimistic-concurrency mechanism and are never persisted: only the mutations of a committed batch become a transaction record.
 
 ## Disk lifecycle
 

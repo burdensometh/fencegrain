@@ -118,7 +118,7 @@ fn pinned_range_resumes_in_byte_order_with_concurrent_changes() {
     let mut batch = Batch::new(org.clone());
     batch.add(Mutation::delete(key("café/z"))).unwrap();
     batch.add(Mutation::put(key("café/b"), b"late".to_vec(), Deadline::Never).unwrap()).unwrap();
-    let generation = store.commit(batch).unwrap();
+    let generation = store.commit(&batch).unwrap();
     store.flush().unwrap();
     store.compact().unwrap();
 

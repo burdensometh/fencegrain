@@ -1,6 +1,6 @@
 use super::protocol::{Command, Reply};
 use super::Engine;
-use crate::{Batch, Error, Moment, Mutation, Result, SnapshotId, Tenant};
+use crate::{Batch, Error, Generation, Guard, Key, Moment, Mutation, Result, SnapshotId, Tenant};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -71,15 +71,13 @@ impl Session {
             Command::Write(tenant, mutation) => self.immediate_write(tenant, mutation),
             Command::Begin(tenant) => self.begin(tenant),
             Command::Stage(mutation) => self.stage(mutation),
-            Command::Commit => {
-                let batch = self
+            Command::Guard(key, generation) => self.stage_guard(key, generation),
+            Command::Commit => self.commit(),
+            Command::Abort => {
+                let dropped = self
                     .pending
                     .take()
-                    .ok_or_else(|| Error::Conflict("no pending transaction on this connection".into()))?;
-                self.engine.commit(batch).map(Reply::Committed)
-            }
-            Command::Abort => {
-                let dropped = self.pending.take().map_or(0, |batch| batch.len());
+                    .map_or(0, |batch| batch.len());
                 Ok(Reply::Aborted(dropped))
             }
             Command::Status => self.engine.status().map(Reply::Status),
@@ -114,11 +112,13 @@ impl Session {
 
     fn immediate_write(&self, tenant: Tenant, mutation: Mutation) -> Result<Reply> {
         if self.pending.is_some() {
-            return Err(Error::Conflict("finish the pending transaction before a standalone write".into()));
+            return Err(Error::Conflict(
+                "finish the pending transaction before a standalone write".into(),
+            ));
         }
         let mut batch = Batch::new(tenant);
         batch.add(mutation)?;
-        self.engine.commit(batch).map(Reply::Committed)
+        self.engine.commit(&batch).map(Reply::Committed)
     }
 
     fn begin(&mut self, tenant: Tenant) -> Result<Reply> {
@@ -136,6 +136,48 @@ impl Session {
             .ok_or_else(|| Error::Conflict("begin a transaction before staging".into()))?;
         batch.add(mutation)?;
         Ok(Reply::Staged(batch.len()))
+    }
+
+    fn stage_guard(&mut self, key: Key, generation: Generation) -> Result<Reply> {
+        let batch = self
+            .pending
+            .as_mut()
+            .ok_or_else(|| Error::Conflict("begin a transaction before guarding".into()))?;
+        let guard = if generation == Generation::ZERO {
+            Guard::absent(key)
+        } else {
+            Guard::version(key, generation)?
+        };
+        batch.guard(guard)?;
+        Ok(Reply::Guarded(batch.guard_count()))
+    }
+
+    fn commit(&mut self) -> Result<Reply> {
+        let Some(batch) = self.pending.take() else {
+            return Err(Error::Conflict(
+                "no pending transaction on this connection".into(),
+            ));
+        };
+        let guarded = batch.guard_count() != 0;
+        let result = if guarded {
+            self.engine.commit_guarded(&batch)
+        } else {
+            self.engine.commit(&batch)
+        };
+        match result {
+            Ok(generation) => {
+                self.pending = None;
+                Ok(Reply::Committed(generation))
+            }
+            Err(error) => {
+                // A rejected guarded batch stays fully staged, including its
+                // predicates, so the worker can re-read the keys and retry. The
+                // engine evaluates guards before any WAL append, so a rejection
+                // spends no LSN or generation and leaves nothing on disk.
+                self.pending = Some(batch);
+                Err(error)
+            }
+        }
     }
 }
 

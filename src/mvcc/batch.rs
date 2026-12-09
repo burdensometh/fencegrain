@@ -1,3 +1,4 @@
+use super::guard::GuardSet;
 use super::value::{decode_content, encode_content, Content};
 use super::{Key, Tenant, Version, MAX_VALUE_BYTES};
 use crate::codec::{Decoder, Encoder};
@@ -43,6 +44,7 @@ pub struct Batch {
     tenant: Tenant,
     mutations: BTreeMap<Key, Content>,
     charged_bytes: usize,
+    pub(crate) guards: GuardSet,
 }
 
 impl Batch {
@@ -52,6 +54,7 @@ impl Batch {
             tenant,
             mutations: BTreeMap::new(),
             charged_bytes,
+            guards: GuardSet::new(),
         }
     }
 

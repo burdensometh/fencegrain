@@ -1,5 +1,5 @@
 use super::token;
-use crate::{Error, Key, Moment, Mutation, Result, SnapshotId, Tenant};
+use crate::{Error, Generation, Key, Moment, Mutation, Result, SnapshotId, Tenant};
 use std::str::{FromStr, SplitAsciiWhitespace};
 
 pub(in crate::service) enum Command {
@@ -19,6 +19,7 @@ pub(in crate::service) enum Command {
     Write(Tenant, Mutation),
     Begin(Tenant),
     Stage(Mutation),
+    Guard(Key, Generation),
     Commit,
     Abort,
     Status,
@@ -54,6 +55,11 @@ impl<'a> Arguments<'a> {
 
     fn key(&mut self) -> Result<Key> {
         token::key(self.next("key")?)
+    }
+
+    fn generation(&mut self) -> Result<Generation> {
+        let number = self.unsigned::<u64>("witnessed generation")?;
+        Ok(Generation::from_number(number))
     }
 
     fn put(&mut self) -> Result<Mutation> {
@@ -131,6 +137,7 @@ pub(in crate::service) fn parse_command(line: &str) -> Result<Option<Command>> {
         "BEGIN" => Command::Begin(args.parse("tenant")?),
         "SET" => Command::Stage(args.put()?),
         "DELETE" => Command::Stage(Mutation::delete(args.key()?)),
+        "GUARD" => Command::Guard(args.key()?, args.generation()?),
         "COMMIT" => Command::Commit,
         "ABORT" => Command::Abort,
         "STATUS" => Command::Status,

@@ -134,6 +134,18 @@ impl Index {
         self.by_tenant.get(tenant)?.get(key)?.visible(key, view)
     }
 
+    /// Generation of the version visible at `view`, or `None` when the key is
+    /// absent there (never written, deleted, or expired at the cut). This is
+    /// the exact quantity a commit-time guard compares against.
+    pub(crate) fn visible_generation(
+        &self,
+        tenant: &Tenant,
+        key: &Key,
+        view: View,
+    ) -> Option<Generation> {
+        self.get(tenant, key, view).map(|row| row.generation)
+    }
+
     pub(super) fn in_range<'a>(
         &'a self,
         tenant: &Tenant,

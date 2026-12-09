@@ -1,5 +1,5 @@
 use crate::compact;
-use crate::mvcc::{ExpiryWindow, Index, IndexStats, Pins, ScanPage, ScanRange};
+use crate::mvcc::{evaluate, ExpiryWindow, Index, IndexStats, Pins, ScanPage, ScanRange};
 use crate::recovery::{self, Catalog, Checkpoint, Recovered};
 use crate::time::{Fence, Observation};
 use crate::wal::{Entry, Progress};
@@ -327,15 +327,41 @@ impl Engine {
         Ok(next.view())
     }
 
-    pub fn commit(&self, batch: Batch) -> Result<Generation> {
+    pub fn commit(&self, batch: &Batch) -> Result<Generation> {
+        self.commit_with_guards(batch, false)
+    }
+
+    /// Commit a batch whose guards are evaluated at the current cut while
+    /// holding the single durable-writer lock. Evaluation and the WAL append
+    /// happen in the same critical section, so a guarded batch either commits
+    /// against exactly the witnessed versions or is rejected before a single
+    /// log byte is written: a rejected batch consumes no LSN or generation and
+    /// leaves nothing to recover after a reopen. The batch is borrowed, so a
+    /// rejected call leaves the caller's staged mutations and predicates intact.
+    pub fn commit_guarded(&self, batch: &Batch) -> Result<Generation> {
+        self.commit_with_guards(batch, true)
+    }
+
+    fn commit_with_guards(&self, batch: &Batch, enforce: bool) -> Result<Generation> {
         let mut disk = self.lock_disk()?;
-        let previous = self.read_state()?.progress;
+        let state = self.write_state()?;
+        let view = state.view();
+        if enforce {
+            let tenant = batch.tenant().clone();
+            if let Err(mismatch) = evaluate(&batch.guards, &tenant, |tenant, key| {
+                state.index.visible_generation(tenant, key, view)
+            }) {
+                return Err(mismatch.conflict());
+            }
+        }
+        let previous = state.progress;
         let fence = Fence::from_durable(previous.moment);
         let generation = previous.generation.checked_successor()?;
-        let commit = batch.into_commit(generation, fence.durable())?;
+        let commit = batch.clone().into_commit(generation, fence.durable())?;
         fence.check_commit(commit.time)?;
         let entry = Entry::Transaction(commit);
         let next = previous.advance(&entry)?;
+        drop(state);
         disk.append(next.lsn, &entry, self.fault)
             .map_err(|error| self.mark_uncertain(error))?;
         let mut state = self.write_state()?;
