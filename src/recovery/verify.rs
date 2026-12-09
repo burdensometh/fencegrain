@@ -1,6 +1,6 @@
 use super::files::{is_regular, RootLock};
 use super::inventory::{inventory, DiskReport};
-use crate::mvcc::Index;
+use crate::mvcc::{Index, Ledger, Receipt};
 use crate::sst::{read_manifest, restore_tables, Manifest, MANIFEST_TEMP_NAME};
 use crate::wal::{read_log, Entry, EventWindow, LogPage, LogScan, Progress, WAL_NAME, WAL_TEMP_NAME};
 use crate::{Error, Result, View};
@@ -27,6 +27,7 @@ pub struct RecoveryReport {
 pub(super) struct Verified {
     pub(super) manifest: Manifest,
     pub(super) index: Index,
+    pub(super) ledger: Ledger,
     pub(super) disk: DiskReport,
     pub(super) log_scan: Option<LogScan>,
 }
@@ -72,10 +73,18 @@ fn verify_with_trace(
     let manifest = read_manifest(root)?;
     let disk = inventory(root, &manifest)?;
     let mut index = restore_tables(root, &manifest)?;
+    let mut ledger = manifest.ledger.clone();
     let path = root.join(WAL_NAME);
     let log_scan = if is_regular(&path)? {
         Some(read_log(&path, manifest.progress, trace, |entry| {
-            if let Entry::Transaction(commit) = entry {
+            if let Entry::Transaction(commit, ticket) = entry {
+                if let Some(ticket) = ticket {
+                    ledger.record(
+                        commit.tenant().clone(),
+                        ticket,
+                        Receipt::from_commit(&commit),
+                    );
+                }
                 index.apply(commit);
             }
         })?)
@@ -96,6 +105,7 @@ fn verify_with_trace(
     Ok(Verified {
         manifest,
         index,
+        ledger,
         disk,
         log_scan,
     })

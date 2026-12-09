@@ -1,19 +1,22 @@
 use super::progress::Progress;
 use crate::codec::{Decoder, Encoder, Frame, Framing};
-use crate::mvcc::{decode_commit, encode_commit, Commit, MAX_BATCH_BYTES};
+use crate::mvcc::{decode_commit, encode_commit, Commit, Ticket, MAX_BATCH_BYTES, MAX_TICKET_BYTES};
 use crate::{Generation, Moment, Result};
 use std::path::Path;
 
 pub(crate) const WAL_NAME: &str = "wal.fg";
 pub(crate) const WAL_TEMP_NAME: &str = "wal.next";
-pub(super) const WAL_FORMAT: Framing = Framing::new(*b"FGWAL001", MAX_BATCH_BYTES + 64);
+pub(super) const WAL_FORMAT: Framing = Framing::new(
+    *b"FGWAL001",
+    MAX_BATCH_BYTES + MAX_TICKET_BYTES + 512,
+);
 const ROOT: u32 = 1;
 const CLOCK: u32 = 2;
 const TRANSACTION: u32 = 3;
 
 pub(crate) enum Entry {
     Clock(Moment),
-    Transaction(Commit),
+    Transaction(Commit, Option<Ticket>),
 }
 
 pub(super) fn encode_base(progress: Progress) -> Result<Vec<u8>> {
@@ -46,8 +49,11 @@ pub(super) fn encode_entry(lsn: u64, entry: &Entry) -> Result<Vec<u8>> {
             encoder.u64(moment.ticks());
             CLOCK
         }
-        Entry::Transaction(commit) => {
+        Entry::Transaction(commit, ticket) => {
             encode_commit(&mut encoder, commit)?;
+            if let Some(ticket) = ticket {
+                ticket.encode(&mut encoder)?;
+            }
             TRANSACTION
         }
     };
@@ -59,7 +65,17 @@ pub(super) fn decode_entry(frame: Frame, path: &Path) -> Result<(u64, Entry)> {
     let lsn = decoder.u64()?;
     let entry = match frame.tag {
         CLOCK => Entry::Clock(Moment::from_ticks(decoder.u64()?)),
-        TRANSACTION => Entry::Transaction(decode_commit(&mut decoder)?),
+        TRANSACTION => {
+            let commit = decode_commit(&mut decoder)?;
+            // Entries written before request tickets existed end after the
+            // commit; a trailing blob is the ticket of an idempotent commit.
+            let ticket = if decoder.remaining() == 0 {
+                None
+            } else {
+                Some(Ticket::decode(&mut decoder)?)
+            };
+            Entry::Transaction(commit, ticket)
+        }
         _ => return Err(decoder.error("invalid WAL entry kind")),
     };
     decoder.finish()?;

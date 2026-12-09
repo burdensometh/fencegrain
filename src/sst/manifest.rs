@@ -1,5 +1,6 @@
 use super::{SegmentMeta, MAX_SEGMENTS};
 use crate::codec::{Decoder, Encoder, Frame, FrameRead, Framing};
+use crate::mvcc::Ledger;
 use crate::recovery::files::{is_regular, sync_dir};
 use crate::wal::Progress;
 use crate::{Error, Fault, Generation, Moment, Result};
@@ -17,6 +18,7 @@ pub(crate) struct Manifest {
     pub(crate) epoch: u64,
     pub(crate) progress: Progress,
     pub(crate) segments: Vec<SegmentMeta>,
+    pub(crate) ledger: Ledger,
 }
 
 impl Manifest {
@@ -75,6 +77,8 @@ impl Manifest {
                 .ok_or_else(|| Error::limit("manifest rows exceed integer range"))?;
             previous = Some(segment);
         }
+        self.ledger
+            .check_bounds(self.progress.generation, self.progress.moment)?;
         Ok(())
     }
 
@@ -89,6 +93,7 @@ impl Manifest {
         for segment in &self.segments {
             segment.encode(&mut encoder)?;
         }
+        self.ledger.encode(&mut encoder)?;
         MANIFEST_FORMAT.encode(ROOT_TAG, &encoder.finish())
     }
 
@@ -108,10 +113,18 @@ impl Manifest {
         for _ in 0..count {
             segments.push(SegmentMeta::decode(&mut decoder)?);
         }
+        // Manifests written before request tickets existed end after the
+        // segment list; a trailing section is the receipt ledger.
+        let ledger = if decoder.remaining() == 0 {
+            Ledger::default()
+        } else {
+            Ledger::decode(&mut decoder)?
+        };
         let manifest = Self {
             epoch,
             progress,
             segments,
+            ledger,
         };
         manifest.validate().map_err(|error| decoder.error(error.to_string()))?;
         decoder.finish()?;

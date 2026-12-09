@@ -122,6 +122,10 @@ impl<'a> Decoder<'a> {
         Error::corrupt(self.path, self.offset.saturating_add(self.cursor as u64), detail)
     }
 
+    pub(crate) fn remaining(&self) -> usize {
+        self.payload.len() - self.cursor
+    }
+
     pub(crate) fn raw(&mut self, size: usize) -> Result<&'a [u8]> {
         let end = self
             .cursor

@@ -1,7 +1,7 @@
 use super::files::RootLock;
 use super::inventory::{clear_abandoned, inventory, DiskReport};
 use super::verify::{verify, RecoveryReport};
-use crate::mvcc::Index;
+use crate::mvcc::{Index, Ledger};
 use crate::sst::{write_manifest, write_run, Manifest, MAX_SEGMENTS};
 use crate::wal::{Entry, Log, Progress, WAL_NAME};
 use crate::{Error, Fault, Result};
@@ -10,6 +10,7 @@ use std::path::Path;
 pub(crate) struct Recovered {
     pub(crate) catalog: Catalog,
     pub(crate) index: Index,
+    pub(crate) ledger: Ledger,
     pub(crate) report: RecoveryReport,
     pub(crate) progress: Progress,
 }
@@ -53,6 +54,7 @@ impl Catalog {
                 segment_target,
             },
             index: verified.index,
+            ledger: verified.ledger,
             report,
             progress,
         })
@@ -88,6 +90,7 @@ impl Catalog {
         mode: Checkpoint,
         index: &Index,
         progress: Progress,
+        ledger: &Ledger,
         fault: Fault,
     ) -> Result<DiskReport> {
         let epoch = self.manifest.next_epoch()?;
@@ -114,6 +117,7 @@ impl Catalog {
             epoch,
             progress,
             segments: tables,
+            ledger: ledger.clone(),
         };
         if fault == Fault::BeforeManifest {
             fault.stop();

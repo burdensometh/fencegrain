@@ -84,7 +84,7 @@ impl Cursor {
         } else {
             match &entry {
                 Entry::Clock(_) => self.replayed_clocks += 1,
-                Entry::Transaction(_) => self.replayed_transactions += 1,
+                Entry::Transaction(..) => self.replayed_transactions += 1,
             }
             replay(entry);
         }

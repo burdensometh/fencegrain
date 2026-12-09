@@ -1,5 +1,5 @@
 use super::token;
-use crate::{Error, Key, Moment, Mutation, Result, SnapshotId, Tenant};
+use crate::{Error, Key, Moment, Mutation, Result, SnapshotId, Tenant, Ticket};
 use std::str::{FromStr, SplitAsciiWhitespace};
 
 pub(in crate::service) enum Command {
@@ -16,11 +16,12 @@ pub(in crate::service) enum Command {
     Compare(SnapshotId, SnapshotId, RangeRequest),
     Expiry(Tenant, String, Moment, u64),
     Release(SnapshotId),
-    Write(Tenant, Mutation),
-    Begin(Tenant),
+    Write(Tenant, Mutation, Option<Ticket>),
+    Begin(Tenant, Option<Ticket>),
     Stage(Mutation),
     Commit,
     Abort,
+    Receipt(Tenant, Ticket),
     Status,
     Flush,
     Preview,
@@ -54,6 +55,17 @@ impl<'a> Arguments<'a> {
 
     fn key(&mut self) -> Result<Key> {
         token::key(self.next("key")?)
+    }
+
+    fn ticket(&mut self) -> Result<Ticket> {
+        token::ticket(self.next("request ticket")?)
+    }
+
+    fn optional_ticket(&mut self) -> Result<Option<Ticket>> {
+        match self.remaining.next() {
+            None => Ok(None),
+            Some(value) => Ok(Some(token::ticket(value)?)),
+        }
     }
 
     fn put(&mut self) -> Result<Mutation> {
@@ -126,13 +138,22 @@ pub(in crate::service) fn parse_command(line: &str) -> Result<Option<Command>> {
             args.parse("tenant")?, args.prefix()?, args.parse("through")?, args.unsigned("bucket width")?,
         ),
         "DROP" => Command::Release(args.parse("snapshot id")?),
-        "PUT" => Command::Write(args.parse("tenant")?, args.put()?),
-        "DEL" => Command::Write(args.parse("tenant")?, Mutation::delete(args.key()?)),
-        "BEGIN" => Command::Begin(args.parse("tenant")?),
+        "PUT" => {
+            let tenant = args.parse("tenant")?;
+            let mutation = args.put()?;
+            Command::Write(tenant, mutation, args.optional_ticket()?)
+        }
+        "DEL" => {
+            let tenant = args.parse("tenant")?;
+            let mutation = Mutation::delete(args.key()?);
+            Command::Write(tenant, mutation, args.optional_ticket()?)
+        }
+        "BEGIN" => Command::Begin(args.parse("tenant")?, args.optional_ticket()?),
         "SET" => Command::Stage(args.put()?),
         "DELETE" => Command::Stage(Mutation::delete(args.key()?)),
         "COMMIT" => Command::Commit,
         "ABORT" => Command::Abort,
+        "RECEIPT" => Command::Receipt(args.parse("tenant")?, args.ticket()?),
         "STATUS" => Command::Status,
         "FLUSH" => Command::Flush,
         "PREVIEW" => Command::Preview,

@@ -1,8 +1,8 @@
 use super::token::{escaped, write_value};
 use crate::{
     CheckpointInfo, Comparison, DiskReport, Error, ExpirySchedule, Generation, LogKind, LogPage,
-    Page, ReadRow, ReclaimReport, RecoveryReport, SegmentInfo, SnapshotId, StoreStatus, TenantUsage,
-    View,
+    Page, ReadRow, Receipt, ReclaimReport, RecoveryReport, SegmentInfo, SnapshotId, StoreStatus,
+    TenantUsage, View,
 };
 use std::io::{self, Write};
 
@@ -20,6 +20,7 @@ pub(in crate::service) enum Reply {
     Staged(usize),
     Aborted(usize),
     Committed(Generation),
+    Receipt(Option<Receipt>),
     Status(StoreStatus),
     Flushed(DiskReport),
     Previewed(ReclaimReport),
@@ -52,6 +53,7 @@ impl Reply {
             Self::Staged(rows) => writeln!(output, "OK STAGED {rows}"),
             Self::Aborted(rows) => writeln!(output, "OK ABORTED {rows}"),
             Self::Committed(generation) => writeln!(output, "OK COMMIT {generation}"),
+            Self::Receipt(receipt) => write_receipt(output, receipt.as_ref()),
             Self::Status(status) => write_status(output, status),
             Self::Flushed(report) => {
                 writeln!(
@@ -79,6 +81,26 @@ pub(super) fn write_read<W: Write>(output: &mut W, view: View, row: Option<&Read
         return write_row_data(output, row);
     }
     writeln!(output, "OK ABSENT {} {}", view.generation, view.moment)
+}
+
+fn write_receipt<W: Write>(output: &mut W, receipt: Option<&Receipt>) -> io::Result<()> {
+    let Some(receipt) = receipt else {
+        return writeln!(output, "OK RECEIPT 0 0 0");
+    };
+    writeln!(
+        output,
+        "OK RECEIPT {} {} {}",
+        receipt.rows.len(),
+        receipt.generation,
+        receipt.committed_at,
+    )?;
+    for row in &receipt.rows {
+        match row.deadline {
+            Some(deadline) => writeln!(output, "TICKET {} {}", escaped(row.key.as_str()), deadline)?,
+            None => writeln!(output, "TICKET {} DELETED", escaped(row.key.as_str()))?,
+        }
+    }
+    Ok(())
 }
 
 fn write_row_data<W: Write>(output: &mut W, row: &ReadRow) -> io::Result<()> {
@@ -172,10 +194,11 @@ fn write_status<W: Write>(output: &mut W, status: &StoreStatus) -> io::Result<()
     )?;
     writeln!(
         output,
-        "versions={} tombstones={} value_bytes={} table_rows={} table_files={} table_bytes={} wal_bytes={}",
+        "versions={} tombstones={} value_bytes={} receipts={} table_rows={} table_files={} table_bytes={} wal_bytes={}",
         status.versions,
         status.tombstones,
         status.value_bytes,
+        status.receipts,
         status.table_rows,
         status.table_files,
         status.table_bytes,
@@ -303,8 +326,16 @@ pub(super) fn write_timeline<W: Write>(output: &mut W, page: &LogPage) -> io::Re
             "EVENT {} {scope} {kind} generation={} time={} offset={} end={}",
             event.lsn, event.view.generation, event.view.moment, event.byte_start, event.byte_end,
         )?;
-        if let LogKind::Transaction { tenant, mutations } = &event.body {
+        if let LogKind::Transaction {
+            tenant,
+            mutations,
+            ticket,
+        } = &event.body
+        {
             write!(output, " tenant={tenant} mutations={mutations}")?;
+            if let Some(ticket) = ticket {
+                write!(output, " ticket={}", escaped(ticket.as_str()))?;
+            }
         }
         writeln!(output)?;
     }

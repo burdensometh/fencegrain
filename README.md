@@ -27,9 +27,10 @@ Commands and replies are UTF-8 line records. Operation names are uppercase. Blan
 
 | Command | Effect |
 | --- | --- |
-| `BEGIN tenant`, `SET key deadline hex`, `DELETE key`, `COMMIT` | Stage one tenant batch and commit it. A duplicate key errors without replacing the staged mutation. An invalid stage leaves the current batch available. |
+| `BEGIN tenant [ticket]`, `SET key deadline hex`, `DELETE key`, `COMMIT` | Stage one tenant batch and commit it. A duplicate key errors without replacing the staged mutation. An invalid stage leaves the current batch available. |
 | `ABORT` | Discard the pending batch. |
-| `PUT tenant key deadline hex`, `DEL tenant key` | Commit a single mutation. |
+| `PUT tenant key deadline hex [ticket]`, `DEL tenant key [ticket]` | Commit a single mutation. |
+| `RECEIPT tenant ticket` | Report the receipt recorded for a request ticket: the original generation and commit time, followed by one `TICKET` row per committed key with its deadline. |
 | `ADVANCE sample` | Durably advance the global logical clock when the sample is greater. The reply gives generation and effective time. |
 | `GET tenant key`, `OGET tenant key sample` | Read one key at the current cut, optionally observing a sample as part of the operation. |
 | `SNAP tenant`, `OSNAP tenant sample` | Pin the current cut, optionally observing a sample before acquiring it. The reply gives handle, generation, and time. |
@@ -44,6 +45,12 @@ Commands and replies are UTF-8 line records. Operation names are uppercase. Blan
 | `PING`, `QUIT` | Test or close the connection. |
 
 `OK READ` gives view generation and time, version generation and commit time, absolute deadline, and value. A miss uses `OK ABSENT` and both view coordinates. A scan header gives generation, time, row count, continuation and examined key count, followed by that many `ROW` records. The continuation is exclusive. Read pages have a 512-row and 4 MiB payload ceiling. The `DIFF`, `EXPIRY`, `FILES`, and `RUNS` header counts are the number of following lines. The bundled TCP client handles these boundaries.
+
+## Request tickets and idempotent commit
+
+`PUT`, `DEL`, and `BEGIN` accept an optional request ticket: an opaque token of up to 256 bytes, escaped like a key. A ticket scopes exactly one committed batch to its tenant, so a client that loses the reply to a commit can safely retry the identical request. The first commit under a tenant's ticket replies `OK COMMIT` with the new generation; a retry carrying the same ticket and an identical batch replies with that original generation and commits nothing — in particular, a retry that arrives after the value expired does not bring it back. A retry under the same ticket with a different deadline, value, key set, or batch shape is rejected with `ERR CONFLICT`. Other tenants may use the same ticket string independently.
+
+The receipt — original generation, commit time, and per-key deadlines — is recorded with the commit and survives restart, overwrite of the value, flush, and compaction. `RECEIPT tenant ticket` reports it as `OK RECEIPT rows generation committed_at` followed by one `TICKET key deadline` line per committed key (`DELETED` for removals); an unknown ticket reports `OK RECEIPT 0 0 0`. `STATUS` counts recorded receipts, and the WAL timeline marks ticketed transactions.
 
 Deadlines are absolute logical ticks. A value is absent at its exact deadline. After selecting the latest generation at or before the view, expiry or deletion masks all earlier generations of that key. Clock samples below the waterline leave the effective time at the waterline. WAL sequence numbers order clock records and transactions. Transaction generations advance only for committed batches.
 

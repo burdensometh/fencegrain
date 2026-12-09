@@ -81,6 +81,21 @@ pub(crate) fn process_console(root: &Path, fault: Option<&str>, input: &str) -> 
     child.wait_with_output().unwrap()
 }
 
+pub(crate) fn process_console_lenient(root: &Path, input: &str) -> Output {
+    let mut child = binary()
+        .arg("console")
+        .arg(root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut sender = child.stdin.take().unwrap();
+    sender.write_all(input.as_bytes()).unwrap();
+    drop(sender);
+    child.wait_with_output().unwrap()
+}
+
 pub(crate) fn successful(output: Output) -> String {
     assert!(output.status.success(), "{output:?}");
     String::from_utf8(output.stdout).unwrap()

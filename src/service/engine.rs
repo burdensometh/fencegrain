@@ -1,12 +1,12 @@
 use crate::compact;
-use crate::mvcc::{ExpiryWindow, Index, IndexStats, Pins, ScanPage, ScanRange};
+use crate::mvcc::{ExpiryWindow, Index, IndexStats, Ledger, Pins, ScanPage, ScanRange};
 use crate::recovery::{self, Catalog, Checkpoint, Recovered};
 use crate::time::{Fence, Observation};
 use crate::wal::{Entry, Progress};
 use crate::{
     Batch, CheckpointInfo, Comparison, DiskReport, Error, ExpirySchedule, Fault, Generation, Key,
-    LogPage, Moment, ReadRow, ReclaimReport, RecoveryReport, Result, SnapshotId, Tenant, TenantUsage,
-    View,
+    LogPage, Moment, ReadRow, Receipt, ReclaimReport, RecoveryReport, Result, SnapshotId, Tenant,
+    TenantUsage, Ticket, View,
 };
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -71,6 +71,7 @@ pub struct StoreStatus {
     pub versions: usize,
     pub tombstones: usize,
     pub value_bytes: u64,
+    pub receipts: usize,
     pub table_bytes: u64,
     pub table_rows: u64,
     pub table_files: usize,
@@ -80,6 +81,7 @@ pub struct StoreStatus {
 struct State {
     index: Index,
     pins: Pins,
+    ledger: Ledger,
     progress: Progress,
     unavailable: bool,
 }
@@ -112,6 +114,7 @@ impl Engine {
         let Recovered {
             catalog,
             index,
+            ledger,
             report,
             progress,
         } = Catalog::open(path.as_ref(), options.segment_target_bytes)?;
@@ -120,6 +123,7 @@ impl Engine {
             state: RwLock::new(State {
                 index,
                 pins: Pins::default(),
+                ledger,
                 progress,
                 unavailable: false,
             }),
@@ -328,22 +332,57 @@ impl Engine {
     }
 
     pub fn commit(&self, batch: Batch) -> Result<Generation> {
+        self.commit_with_ticket(batch, None)
+    }
+
+    /// Commit a batch under an optional request ticket. A ticket is scoped to
+    /// the batch's tenant. When the tenant already has a receipt for the
+    /// ticket, an identical batch is not committed again — the original
+    /// generation is returned, so a late retry cannot reactivate an expired
+    /// value — while a different batch under the same ticket is a conflict.
+    pub fn commit_with_ticket(&self, batch: Batch, ticket: Option<Ticket>) -> Result<Generation> {
         let mut disk = self.lock_disk()?;
-        let previous = self.read_state()?.progress;
+        let previous = {
+            let state = self.read_state()?;
+            if let Some(ticket) = &ticket {
+                if let Some(receipt) = state.ledger.lookup(batch.tenant(), ticket) {
+                    return if receipt.matches(&batch) {
+                        Ok(receipt.generation)
+                    } else {
+                        Err(Error::Conflict(format!(
+                            "request ticket {ticket} was already committed with different content"
+                        )))
+                    };
+                }
+            }
+            state.progress
+        };
         let fence = Fence::from_durable(previous.moment);
         let generation = previous.generation.checked_successor()?;
         let commit = batch.into_commit(generation, fence.durable())?;
         fence.check_commit(commit.time)?;
-        let entry = Entry::Transaction(commit);
+        let receipt = ticket.as_ref().map(|_| Receipt::from_commit(&commit));
+        let entry = Entry::Transaction(commit, ticket);
         let next = previous.advance(&entry)?;
         disk.append(next.lsn, &entry, self.fault)
             .map_err(|error| self.mark_uncertain(error))?;
         let mut state = self.write_state()?;
-        if let Entry::Transaction(commit) = entry {
+        if let Entry::Transaction(commit, ticket) = entry {
+            if let (Some(ticket), Some(receipt)) = (ticket, receipt) {
+                state
+                    .ledger
+                    .record(commit.tenant().clone(), ticket, receipt);
+            }
             state.index.apply(commit);
         }
         state.progress = next;
         Ok(generation)
+    }
+
+    /// Look up the durable receipt recorded for one tenant's request ticket.
+    pub fn receipt(&self, tenant: &Tenant, ticket: &Ticket) -> Result<Option<Receipt>> {
+        let state = self.read_state()?;
+        Ok(state.ledger.lookup(tenant, ticket).cloned())
     }
 
     pub fn flush(&self) -> Result<DiskReport> {
@@ -355,8 +394,9 @@ impl Engine {
         }
         disk.ensure_flush_capacity(progress)?;
         let index = state.index.clone();
+        let ledger = state.ledger.clone();
         drop(state);
-        disk.checkpoint(Checkpoint::AppendRun, &index, progress, self.fault)
+        disk.checkpoint(Checkpoint::AppendRun, &index, progress, &ledger, self.fault)
             .map_err(|error| self.mark_uncertain(error))
     }
 
@@ -373,6 +413,7 @@ impl Engine {
         let state = self.read_state()?;
         let progress = state.progress;
         let mut plan = compact::plan(&state.index, &state.pins, state.view());
+        let ledger = state.ledger.clone();
         drop(state);
         plan.report.physical_before = disk.inventory()?;
         if progress.lsn == 0 && disk.manifest().epoch == 0 {
@@ -380,7 +421,7 @@ impl Engine {
             return Ok(plan.report);
         }
         let report = disk
-            .checkpoint(Checkpoint::ReplaceRuns, &plan.index, progress, self.fault)
+            .checkpoint(Checkpoint::ReplaceRuns, &plan.index, progress, &ledger, self.fault)
             .map_err(|error| self.mark_uncertain(error))?;
         self.write_state()?.index = plan.index;
         plan.report.published_epoch = disk.manifest().epoch;
@@ -417,6 +458,7 @@ impl Engine {
             versions,
             tombstones,
             value_bytes,
+            receipts: state.ledger.len(),
             table_bytes: manifest.bytes(),
             table_rows: manifest.rows(),
             table_files: manifest.segments.len(),

@@ -1,5 +1,5 @@
 use super::{Entry, Progress};
-use crate::{Error, Result, Tenant, View};
+use crate::{Error, Result, Tenant, Ticket, View};
 
 pub(crate) const MAX_EVENTS: usize = 512;
 
@@ -9,6 +9,7 @@ pub enum LogKind {
     Transaction {
         tenant: Tenant,
         mutations: usize,
+        ticket: Option<Ticket>,
     },
 }
 
@@ -66,9 +67,10 @@ impl EventWindow {
         }
         let body = match entry {
             Entry::Clock(_) => LogKind::Clock,
-            Entry::Transaction(commit) => LogKind::Transaction {
+            Entry::Transaction(commit, ticket) => LogKind::Transaction {
                 tenant: commit.tenant().clone(),
                 mutations: commit.len(),
+                ticket: ticket.clone(),
             },
         };
         self.page.events.push(LogEvent {

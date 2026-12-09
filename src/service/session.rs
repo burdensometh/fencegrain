@@ -1,15 +1,20 @@
 use super::protocol::{Command, Reply};
 use super::Engine;
-use crate::{Batch, Error, Moment, Mutation, Result, SnapshotId, Tenant};
+use crate::{Batch, Error, Moment, Mutation, Result, SnapshotId, Tenant, Ticket};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
 const MAX_SESSION_PINS: usize = 64;
 
+struct Pending {
+    batch: Batch,
+    ticket: Option<Ticket>,
+}
+
 pub(super) struct Session {
     engine: Arc<Engine>,
     pins: BTreeSet<SnapshotId>,
-    pending: Option<Batch>,
+    pending: Option<Pending>,
 }
 
 impl Session {
@@ -68,19 +73,24 @@ impl Session {
                 self.pins.remove(&id);
                 Ok(Reply::Released)
             }
-            Command::Write(tenant, mutation) => self.immediate_write(tenant, mutation),
-            Command::Begin(tenant) => self.begin(tenant),
+            Command::Write(tenant, mutation, ticket) => self.immediate_write(tenant, mutation, ticket),
+            Command::Begin(tenant, ticket) => self.begin(tenant, ticket),
             Command::Stage(mutation) => self.stage(mutation),
             Command::Commit => {
-                let batch = self
+                let pending = self
                     .pending
                     .take()
                     .ok_or_else(|| Error::Conflict("no pending transaction on this connection".into()))?;
-                self.engine.commit(batch).map(Reply::Committed)
+                self.engine
+                    .commit_with_ticket(pending.batch, pending.ticket)
+                    .map(Reply::Committed)
             }
             Command::Abort => {
-                let dropped = self.pending.take().map_or(0, |batch| batch.len());
+                let dropped = self.pending.take().map_or(0, |pending| pending.batch.len());
                 Ok(Reply::Aborted(dropped))
+            }
+            Command::Receipt(tenant, ticket) => {
+                self.engine.receipt(&tenant, &ticket).map(Reply::Receipt)
             }
             Command::Status => self.engine.status().map(Reply::Status),
             Command::Flush => self.engine.flush().map(Reply::Flushed),
@@ -112,30 +122,35 @@ impl Session {
         Ok(Reply::Pinned(id, view))
     }
 
-    fn immediate_write(&self, tenant: Tenant, mutation: Mutation) -> Result<Reply> {
+    fn immediate_write(&self, tenant: Tenant, mutation: Mutation, ticket: Option<Ticket>) -> Result<Reply> {
         if self.pending.is_some() {
             return Err(Error::Conflict("finish the pending transaction before a standalone write".into()));
         }
         let mut batch = Batch::new(tenant);
         batch.add(mutation)?;
-        self.engine.commit(batch).map(Reply::Committed)
+        self.engine
+            .commit_with_ticket(batch, ticket)
+            .map(Reply::Committed)
     }
 
-    fn begin(&mut self, tenant: Tenant) -> Result<Reply> {
+    fn begin(&mut self, tenant: Tenant, ticket: Option<Ticket>) -> Result<Reply> {
         if self.pending.is_some() {
             return Err(Error::Conflict("transaction already active".into()));
         }
-        self.pending = Some(Batch::new(tenant));
+        self.pending = Some(Pending {
+            batch: Batch::new(tenant),
+            ticket,
+        });
         Ok(Reply::Begun)
     }
 
     fn stage(&mut self, mutation: Mutation) -> Result<Reply> {
-        let batch = self
+        let pending = self
             .pending
             .as_mut()
             .ok_or_else(|| Error::Conflict("begin a transaction before staging".into()))?;
-        batch.add(mutation)?;
-        Ok(Reply::Staged(batch.len()))
+        pending.batch.add(mutation)?;
+        Ok(Reply::Staged(pending.batch.len()))
     }
 }
 

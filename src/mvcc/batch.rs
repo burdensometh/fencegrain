@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 pub(crate) const MAX_BATCH_BYTES: usize = 8 * 1024 * 1024;
-const MAX_MUTATIONS: usize = 512;
+pub(crate) const MAX_MUTATIONS: usize = 512;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Mutation {
@@ -86,6 +86,10 @@ impl Batch {
         &self.tenant
     }
 
+    pub(crate) fn mutations(&self) -> impl Iterator<Item = (&Key, &Content)> {
+        self.mutations.iter()
+    }
+
     pub(crate) fn into_commit(self, generation: Generation, time: Moment) -> Result<Commit> {
         if self.is_empty() {
             return Err(Error::input("cannot commit an empty batch"));
@@ -112,6 +116,10 @@ impl Commit {
 
     pub(crate) fn len(&self) -> usize {
         self.batch.len()
+    }
+
+    pub(crate) fn mutations(&self) -> impl Iterator<Item = (&Key, &Content)> {
+        self.batch.mutations()
     }
 
     pub(crate) fn into_versions(self) -> (Tenant, impl Iterator<Item = (Key, Version)>) {

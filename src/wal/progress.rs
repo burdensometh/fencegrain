@@ -45,7 +45,7 @@ impl Progress {
                 ..self
             }),
             Entry::Clock(_) => Err(Error::input("WAL clock record does not advance time")),
-            Entry::Transaction(commit) => {
+            Entry::Transaction(commit, _) => {
                 if commit.generation != self.generation.checked_successor()? {
                     return Err(Error::input("transaction generations are not contiguous"));
                 }

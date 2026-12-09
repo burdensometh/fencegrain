@@ -11,8 +11,8 @@ mod wal;
 pub use compact::ReclaimReport;
 pub use error::{Error, Result};
 pub use mvcc::{
-    Batch, Comparison, ExpiryBucket, ExpirySchedule, Key, Mutation, ReadRow, SnapshotId, Tenant,
-    TenantUsage, ViewChange, MAX_VALUE_BYTES,
+    Batch, Comparison, ExpiryBucket, ExpirySchedule, Key, Mutation, ReadRow, Receipt, ReceiptRow,
+    SnapshotId, Tenant, TenantUsage, Ticket, ViewChange, MAX_VALUE_BYTES,
 };
 pub use recovery::{DiskArtifact, DiskReport, RecoveryReport};
 pub use service::{Engine, Fault, Options, Page, StoreStatus};

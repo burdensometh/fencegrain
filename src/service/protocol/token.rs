@@ -1,5 +1,5 @@
 use crate::mvcc::MAX_KEY_BYTES;
-use crate::{Error, Key, Result, MAX_VALUE_BYTES};
+use crate::{Error, Key, Result, Ticket, MAX_VALUE_BYTES};
 use std::io::{self, Write};
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -19,6 +19,10 @@ fn byte_pair(pair: &[u8]) -> Option<u8> {
 
 pub(super) fn key(input: &str) -> Result<Key> {
     Key::new(key_text(input)?)
+}
+
+pub(super) fn ticket(input: &str) -> Result<Ticket> {
+    Ticket::new(key_text(input)?)
 }
 
 pub(super) fn key_text(input: &str) -> Result<String> {
