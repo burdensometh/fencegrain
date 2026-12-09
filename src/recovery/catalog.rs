@@ -44,14 +44,35 @@ impl Catalog {
         let mut report = verified.report();
         report.removed_artifacts = count;
         report.removed_bytes = bytes;
-        report.disk = inventory(root.path(), &verified.manifest)?;
+
+        let mut catalog = Self {
+            root,
+            manifest: verified.manifest,
+            log,
+            segment_target,
+        };
+        // Two cases still need a final replacement run before serving:
+        // a purge replayed beyond the checkpoint whose replacement run never
+        // published, and a published replacement whose WAL rotation never
+        // happened. In both, a live log frame can still encode erased values.
+        let log_has_purge = verified
+            .log_scan
+            .as_ref()
+            .is_some_and(|scan| scan.purges_seen);
+        if verified.pending_purge || log_has_purge {
+            catalog
+                .checkpoint(Checkpoint::ReplaceRuns, &verified.index, progress, Fault::None)
+                .map_err(|error| {
+                    Error::corrupt(
+                        &path.join(WAL_NAME),
+                        progress.lsn,
+                        format!("could not finish a durable purge: {error}"),
+                    )
+                })?;
+        }
+        report.disk = inventory(catalog.root.path(), &catalog.manifest)?;
         Ok(Recovered {
-            catalog: Self {
-                root,
-                manifest: verified.manifest,
-                log,
-                segment_target,
-            },
+            catalog,
             index: verified.index,
             report,
             progress,

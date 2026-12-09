@@ -12,6 +12,11 @@ pub(crate) struct LogScan {
     pub(crate) covered_records: u64,
     pub(crate) replayed_transactions: u64,
     pub(crate) replayed_clocks: u64,
+    /// True when any purge record is encoded in this WAL, whether covered by
+    /// the manifest or replayed. A covered purge means the log was not
+    /// rotated after the checkpoint that erased the key, so the frame may
+    /// still physically encode values that must not survive.
+    pub(crate) purges_seen: bool,
     pub(crate) valid_bytes: u64,
     pub(crate) physical_bytes: u64,
     pub(crate) partial_bytes: u64,
@@ -24,6 +29,7 @@ struct Cursor {
     covered_records: u64,
     replayed_transactions: u64,
     replayed_clocks: u64,
+    purges_seen: bool,
 }
 
 impl Cursor {
@@ -45,6 +51,7 @@ impl Cursor {
             covered_records: 0,
             replayed_transactions: 0,
             replayed_clocks: 0,
+            purges_seen: false,
         })
     }
 
@@ -69,6 +76,9 @@ impl Cursor {
             return Err(Error::corrupt(path, start, "discontinuous log sequence"));
         }
         let covered = next.lsn <= self.checkpoint.lsn;
+        if matches!(&entry, Entry::Purge(_)) {
+            self.purges_seen = true;
+        }
         if let Some(trace) = trace {
             trace.observe(next, &entry, start, end, covered);
         }
@@ -84,7 +94,7 @@ impl Cursor {
         } else {
             match &entry {
                 Entry::Clock(_) => self.replayed_clocks += 1,
-                Entry::Transaction(_) => self.replayed_transactions += 1,
+                Entry::Transaction(_) | Entry::Purge(_) => self.replayed_transactions += 1,
             }
             replay(entry);
         }
@@ -110,6 +120,7 @@ impl Cursor {
             covered_records: self.covered_records,
             replayed_transactions: self.replayed_transactions,
             replayed_clocks: self.replayed_clocks,
+            purges_seen: self.purges_seen,
             valid_bytes,
             physical_bytes,
             partial_bytes: physical_bytes - valid_bytes,

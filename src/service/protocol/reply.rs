@@ -1,8 +1,8 @@
 use super::token::{escaped, write_value};
 use crate::{
     CheckpointInfo, Comparison, DiskReport, Error, ExpirySchedule, Generation, LogKind, LogPage,
-    Page, ReadRow, ReclaimReport, RecoveryReport, SegmentInfo, SnapshotId, StoreStatus, TenantUsage,
-    View,
+    Page, PurgeReport, ReadRow, ReclaimReport, RecoveryReport, SegmentInfo, SnapshotId, StoreStatus,
+    TenantUsage, View,
 };
 use std::io::{self, Write};
 
@@ -20,6 +20,7 @@ pub(in crate::service) enum Reply {
     Staged(usize),
     Aborted(usize),
     Committed(Generation),
+    Purged(PurgeReport),
     Status(StoreStatus),
     Flushed(DiskReport),
     Previewed(ReclaimReport),
@@ -52,6 +53,7 @@ impl Reply {
             Self::Staged(rows) => writeln!(output, "OK STAGED {rows}"),
             Self::Aborted(rows) => writeln!(output, "OK ABORTED {rows}"),
             Self::Committed(generation) => writeln!(output, "OK COMMIT {generation}"),
+            Self::Purged(report) => write_purge(output, report),
             Self::Status(status) => write_status(output, status),
             Self::Flushed(report) => {
                 writeln!(
@@ -155,6 +157,17 @@ fn write_expiry<W: Write>(output: &mut W, schedule: &ExpirySchedule) -> io::Resu
         writeln!(output, "BUCKET {start} {end} {} {}", bucket.keys, bucket.value_bytes)?;
     }
     Ok(())
+}
+
+fn write_purge<W: Write>(output: &mut W, report: &PurgeReport) -> io::Result<()> {
+    let generation = report
+        .generation
+        .map_or_else(|| "-".to_owned(), |generation| generation.to_string());
+    writeln!(
+        output,
+        "OK PURGE generation={generation} versions_removed={} invalidated_snapshots={}",
+        report.versions_removed, report.invalidated_snapshots,
+    )
 }
 
 fn write_status<W: Write>(output: &mut W, status: &StoreStatus) -> io::Result<()> {
@@ -297,14 +310,21 @@ pub(super) fn write_timeline<W: Write>(output: &mut W, page: &LogPage) -> io::Re
         let kind = match &event.body {
             LogKind::Clock => "CLOCK",
             LogKind::Transaction { .. } => "TRANSACTION",
+            LogKind::Purge { .. } => "PURGE",
         };
         write!(
             output,
             "EVENT {} {scope} {kind} generation={} time={} offset={} end={}",
             event.lsn, event.view.generation, event.view.moment, event.byte_start, event.byte_end,
         )?;
-        if let LogKind::Transaction { tenant, mutations } = &event.body {
-            write!(output, " tenant={tenant} mutations={mutations}")?;
+        match &event.body {
+            LogKind::Transaction { tenant, mutations } => {
+                write!(output, " tenant={tenant} mutations={mutations}")?;
+            }
+            LogKind::Purge { tenant } => {
+                write!(output, " tenant={tenant}")?;
+            }
+            LogKind::Clock => {}
         }
         writeln!(output)?;
     }

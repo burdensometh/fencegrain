@@ -30,6 +30,7 @@ Commands and replies are UTF-8 line records. Operation names are uppercase. Blan
 | `BEGIN tenant`, `SET key deadline hex`, `DELETE key`, `COMMIT` | Stage one tenant batch and commit it. A duplicate key errors without replacing the staged mutation. An invalid stage leaves the current batch available. |
 | `ABORT` | Discard the pending batch. |
 | `PUT tenant key deadline hex`, `DEL tenant key` | Commit a single mutation. |
+| `PURGE tenant key` | Durably erase every version of one key, including its history, its tombstones, and any values still written to the WAL or to live tables. The purge takes its own generation, so read views pinned at or before it can no longer serve that key while the tenant's other keys and other tenants keep reading. A purge is refused on a connection with a pending batch. |
 | `ADVANCE sample` | Durably advance the global logical clock when the sample is greater. The reply gives generation and effective time. |
 | `GET tenant key`, `OGET tenant key sample` | Read one key at the current cut, optionally observing a sample as part of the operation. |
 | `SNAP tenant`, `OSNAP tenant sample` | Pin the current cut, optionally observing a sample before acquiring it. The reply gives handle, generation, and time. |
@@ -44,6 +45,8 @@ Commands and replies are UTF-8 line records. Operation names are uppercase. Blan
 | `PING`, `QUIT` | Test or close the connection. |
 
 `OK READ` gives view generation and time, version generation and commit time, absolute deadline, and value. A miss uses `OK ABSENT` and both view coordinates. A scan header gives generation, time, row count, continuation and examined key count, followed by that many `ROW` records. The continuation is exclusive. Read pages have a 512-row and 4 MiB payload ceiling. The `DIFF`, `EXPIRY`, `FILES`, and `RUNS` header counts are the number of following lines. The bundled TCP client handles these boundaries.
+
+`OK PURGE` reports the assigned generation, the number of in-memory versions removed, and how many live snapshots could have observed a removed value. Purging rewrites the whole store as a replacement run and rotates the WAL in the same step, so a cold open, an offline `inspect`, or a WAL timeline can no longer decode the purged values. A snapshot of the tenant pinned below the purge generation answers `ERR MISSING` for that key only; the same handle keeps serving the tenant's remaining keys. If a purge frame reaches the WAL but the process exits before its replacement run publishes, the next open finishes the erasure from the replayed record before serving.
 
 Deadlines are absolute logical ticks. A value is absent at its exact deadline. After selecting the latest generation at or before the view, expiry or deletion masks all earlier generations of that key. Clock samples below the waterline leave the effective time at the waterline. WAL sequence numbers order clock records and transactions. Transaction generations advance only for committed batches.
 

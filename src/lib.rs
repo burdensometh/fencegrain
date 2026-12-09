@@ -15,7 +15,7 @@ pub use mvcc::{
     TenantUsage, ViewChange, MAX_VALUE_BYTES,
 };
 pub use recovery::{DiskArtifact, DiskReport, RecoveryReport};
-pub use service::{Engine, Fault, Options, Page, StoreStatus};
+pub use service::{Engine, Fault, Options, Page, PurgeReport, StoreStatus};
 pub use sst::{CheckpointInfo, SegmentInfo, SortedRun};
 pub use time::{Deadline, Generation, Moment, View};
 pub use wal::{LogEvent, LogKind, LogPage};

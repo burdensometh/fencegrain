@@ -5,7 +5,7 @@ mod server;
 mod session;
 mod transport;
 
-pub use engine::{Engine, Options, Page, StoreStatus};
+pub use engine::{Engine, Options, Page, PurgeReport, StoreStatus};
 pub use fault::Fault;
 pub use protocol::{
     write_disk_report, write_inspected_page, write_inspected_row, write_log_timeline,

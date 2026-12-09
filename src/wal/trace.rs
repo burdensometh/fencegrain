@@ -10,6 +10,9 @@ pub enum LogKind {
         tenant: Tenant,
         mutations: usize,
     },
+    Purge {
+        tenant: Tenant,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -69,6 +72,9 @@ impl EventWindow {
             Entry::Transaction(commit) => LogKind::Transaction {
                 tenant: commit.tenant().clone(),
                 mutations: commit.len(),
+            },
+            Entry::Purge(purge) => LogKind::Purge {
+                tenant: purge.tenant.clone(),
             },
         };
         self.page.events.push(LogEvent {

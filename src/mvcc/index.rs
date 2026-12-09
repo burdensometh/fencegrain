@@ -118,6 +118,26 @@ impl Index {
         debug_assert!(previous.is_none());
     }
 
+    /// Removes every version of one tenant key and returns the dropped history.
+    ///
+    /// The whole chain, including tombstones and shadow records, disappears so
+    /// that no earlier value can be re-exposed by an older view.
+    fn remove_key(&mut self, tenant: &Tenant, key: &Key) -> Option<History> {
+        let keys = self.by_tenant.get_mut(tenant)?;
+        let removed = keys.remove(key)?;
+        if keys.is_empty() {
+            self.by_tenant.remove(tenant);
+        }
+        Some(removed)
+    }
+
+    /// Applies a durable purge: the tenant key is dropped along with every
+    /// version it ever held. Returns the number of versions removed.
+    pub(crate) fn purge(&mut self, tenant: &Tenant, key: &Key) -> usize {
+        self.remove_key(tenant, key)
+            .map_or(0, |history| history.versions().len())
+    }
+
     pub(crate) fn histories(&self) -> impl Iterator<Item = (&Tenant, &Key, &History)> {
         self.by_tenant
             .iter()

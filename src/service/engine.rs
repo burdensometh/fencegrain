@@ -2,7 +2,7 @@ use crate::compact;
 use crate::mvcc::{ExpiryWindow, Index, IndexStats, Pins, ScanPage, ScanRange};
 use crate::recovery::{self, Catalog, Checkpoint, Recovered};
 use crate::time::{Fence, Observation};
-use crate::wal::{Entry, Progress};
+use crate::wal::{Entry, Progress, Purge};
 use crate::{
     Batch, CheckpointInfo, Comparison, DiskReport, Error, ExpirySchedule, Fault, Generation, Key,
     LogPage, Moment, ReadRow, ReclaimReport, RecoveryReport, Result, SnapshotId, Tenant, TenantUsage,
@@ -56,6 +56,17 @@ impl Page {
             examined: page.examined,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PurgeReport {
+    /// Commit generation assigned to the purge. It becomes the new visible
+    /// generation.
+    pub generation: Option<Generation>,
+    /// Versions deleted from the in-memory index and from future checkpoints.
+    pub versions_removed: usize,
+    /// Number of snapshots that could have observed a removed value.
+    pub invalidated_snapshots: usize,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -250,6 +261,7 @@ impl Engine {
 
     pub fn snapshot_get(&self, id: SnapshotId, key: &Key) -> Result<(View, Option<ReadRow>)> {
         let state = self.read_state()?;
+        state.pins.check_readable(id, key)?;
         let (tenant, view) = state.pins.lookup(id)?;
         Ok((view, state.index.get(tenant, key, view)))
     }
@@ -344,6 +356,72 @@ impl Engine {
         }
         state.progress = next;
         Ok(generation)
+    }
+
+    /// Durably erases every version of one tenant key.
+    ///
+    /// The purge is written to the WAL as its own generation-bearing record,
+    /// then published as a replacement run built from the pruned index and
+    /// the WAL is rotated away in the same checkpoint. After this call the
+    /// purged values no longer exist in any live table or WAL frame, so an
+    /// offline `inspect` or cold open cannot recover them.
+    ///
+    /// Every read view that could project one of the erased values is retired
+    /// for that key only: a snapshot pinned before the purge answers
+    /// `ERR MISSING` for the key, while the same handle and every later view
+    /// still serve the tenant's other keys, and other tenants keep their full
+    /// history.
+    pub fn purge(&self, tenant: &Tenant, key: &Key) -> Result<PurgeReport> {
+        let mut disk = self.lock_disk()?;
+        let state = self.read_state()?;
+        let previous = state.progress;
+        let generation = previous.generation.checked_successor()?;
+        let entry = Entry::Purge(Purge {
+            generation,
+            tenant: tenant.clone(),
+            key: key.clone(),
+        });
+        let next = previous.advance(&entry)?;
+        disk.append(next.lsn, &entry, self.fault)
+            .map_err(|error| self.mark_uncertain(error))?;
+        let mut pruned = state.index.clone();
+        drop(state);
+
+        // Swap the in-memory coordinate and purge record in one guarded step
+        // so a concurrent reader sees either the quiescent pre-purge state or
+        // a state where the key is already gone, never a mixture. A snapshot
+        // is retired only when its own view could project a removed value; a
+        // history made of tombstones, or one taken before the value was ever
+        // written, leaves the handle fully usable.
+        let (versions_removed, invalidated_snapshots) = {
+            let mut state = self.write_state()?;
+            let retired: Vec<SnapshotId> = state
+                .pins
+                .tenant_views(tenant)
+                .into_iter()
+                .filter(|(_, view)| state.index.get(tenant, key, *view).is_some())
+                .map(|(id, _)| id)
+                .collect();
+            for id in &retired {
+                state.pins.mark_stale(*id, key);
+            }
+            let versions_removed = pruned.purge(tenant, key);
+            state.index = pruned.clone();
+            state.progress = next;
+            (versions_removed, retired.len())
+        };
+
+        // A replacement run carries every surviving version; once published,
+        // the WAL is rotated to a base at the purge coordinate so no earlier
+        // frame can still encode the purged values.
+        disk.checkpoint(Checkpoint::ReplaceRuns, &pruned, next, self.fault)
+            .map_err(|error| self.mark_uncertain(error))?;
+
+        Ok(PurgeReport {
+            generation: Some(generation),
+            versions_removed,
+            invalidated_snapshots,
+        })
     }
 
     pub fn flush(&self) -> Result<DiskReport> {

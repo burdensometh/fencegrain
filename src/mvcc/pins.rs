@@ -1,6 +1,6 @@
-use super::Tenant;
+use super::{Key, Tenant};
 use crate::{Error, Result, View};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
 
@@ -45,6 +45,11 @@ pub(crate) struct Pin {
 pub(crate) struct Pins {
     live: BTreeMap<SnapshotId, Pin>,
     issued: u64,
+    /// Keys a live snapshot lost to a purge. Each entry names a snapshot that
+    /// could still project a value erased by that purge, so the handle is
+    /// retired for those keys only. Other keys of the tenant and other
+    /// tenants keep reading through the same handle.
+    stale: BTreeMap<SnapshotId, BTreeSet<Key>>,
 }
 
 impl Pins {
@@ -69,7 +74,31 @@ impl Pins {
             .ok_or_else(|| Error::missing("snapshot is no longer available"))
     }
 
+    /// Every live snapshot of one tenant and the view it pinned.
+    pub(crate) fn tenant_views(&self, tenant: &Tenant) -> Vec<(SnapshotId, View)> {
+        self.live
+            .iter()
+            .filter(|(_, pin)| &pin.tenant == tenant)
+            .map(|(id, pin)| (*id, pin.view))
+            .collect()
+    }
+
+    /// Ensures a snapshot still owns its read view of one key.
+    pub(crate) fn check_readable(&self, id: SnapshotId, key: &Key) -> Result<()> {
+        if self.stale.get(&id).is_some_and(|keys| keys.contains(key)) {
+            return Err(Error::missing("snapshot was invalidated by a purge"));
+        }
+        Ok(())
+    }
+
+    /// Retires one snapshot for one key after a purge erased a value that the
+    /// snapshot's view could still project.
+    pub(crate) fn mark_stale(&mut self, id: SnapshotId, key: &Key) {
+        self.stale.entry(id).or_default().insert(key.clone());
+    }
+
     pub(crate) fn release(&mut self, id: SnapshotId) -> bool {
+        self.stale.remove(&id);
         self.live.remove(&id).is_some()
     }
 

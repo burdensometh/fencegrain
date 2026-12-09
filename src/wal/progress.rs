@@ -58,6 +58,18 @@ impl Progress {
                     ..self
                 })
             }
+            Entry::Purge(purge) => {
+                // A purge is a committed, generation-bearing change: it moves
+                // the visible coordinate even though it stores no value.
+                if purge.generation != self.generation.checked_successor()? {
+                    return Err(Error::input("purge generations are not contiguous"));
+                }
+                Ok(Self {
+                    lsn,
+                    generation: purge.generation,
+                    ..self
+                })
+            }
         }
     }
 }

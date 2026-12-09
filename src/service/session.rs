@@ -69,6 +69,14 @@ impl Session {
                 Ok(Reply::Released)
             }
             Command::Write(tenant, mutation) => self.immediate_write(tenant, mutation),
+            Command::Purge(tenant, key) => {
+                if self.pending.is_some() {
+                    return Err(Error::Conflict(
+                        "finish the pending transaction before a purge".into(),
+                    ));
+                }
+                self.engine.purge(&tenant, &key).map(Reply::Purged)
+            }
             Command::Begin(tenant) => self.begin(tenant),
             Command::Stage(mutation) => self.stage(mutation),
             Command::Commit => {

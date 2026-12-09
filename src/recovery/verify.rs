@@ -29,6 +29,11 @@ pub(super) struct Verified {
     pub(super) index: Index,
     pub(super) disk: DiskReport,
     pub(super) log_scan: Option<LogScan>,
+    /// True when a purge record was replayed from the WAL beyond the
+    /// checkpoint. Its values are already gone from the index, but they can
+    /// still be encoded in older live tables and log frames until a
+    /// replacement run is published.
+    pub(super) pending_purge: bool,
 }
 
 impl Verified {
@@ -73,11 +78,15 @@ fn verify_with_trace(
     let disk = inventory(root, &manifest)?;
     let mut index = restore_tables(root, &manifest)?;
     let path = root.join(WAL_NAME);
+    let mut pending_purge = false;
     let log_scan = if is_regular(&path)? {
-        Some(read_log(&path, manifest.progress, trace, |entry| {
-            if let Entry::Transaction(commit) = entry {
-                index.apply(commit);
+        Some(read_log(&path, manifest.progress, trace, |entry| match entry {
+            Entry::Transaction(commit) => index.apply(commit),
+            Entry::Purge(purge) => {
+                index.purge(&purge.tenant, &purge.key);
+                pending_purge = true;
             }
+            Entry::Clock(_) => {}
         })?)
     } else if allow_initialization
         && manifest.epoch == 0
@@ -98,6 +107,7 @@ fn verify_with_trace(
         index,
         disk,
         log_scan,
+        pending_purge,
     })
 }
 

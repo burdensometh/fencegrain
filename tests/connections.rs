@@ -50,3 +50,26 @@ fn bundled_tcp_client_handles_multiline_and_keeps_stream_aligned() {
     assert!(output.contains("RUN SEGMENT table-"));
     assert!(output.ends_with("OK PONG\nOK BYE\n"));
 }
+
+#[test]
+fn purge_over_tcp_retires_the_key_for_old_pins_and_keeps_others() {
+    let root = Scratch::new("purge-clients");
+    let server = Server::start(root.path());
+    let mut reader = server.client();
+    let mut writer = server.client();
+
+    assert_eq!(writer.request("ADVANCE 4"), "OK CLOCK 0 4");
+    assert_eq!(writer.request("PUT acme secret - 6161"), "OK COMMIT 1");
+    assert_eq!(writer.request("PUT acme keep - 6262"), "OK COMMIT 2");
+    assert_eq!(writer.request("PUT other secret - 6363"), "OK COMMIT 3");
+    assert_eq!(reader.request("SNAP acme"), "OK SNAP 1 3 4");
+    assert!(writer.request("PURGE acme secret").starts_with("OK PURGE generation=4 "));
+    assert!(reader.request("SGET 1 secret").starts_with("ERR MISSING"));
+    assert_eq!(reader.request("SGET 1 keep"), "OK READ 3 4 2 4 - 6262");
+    assert_eq!(reader.request("GET other secret"), "OK READ 4 4 3 4 - 6363");
+    assert_eq!(reader.request("GET acme secret"), "OK ABSENT 4 4");
+    assert!(writer.request("BEGIN acme").starts_with("OK BEGIN"));
+    assert!(writer.request("PURGE acme keep").starts_with("ERR CONFLICT "));
+    assert_eq!(writer.request("ABORT"), "OK ABORTED 0");
+    assert!(writer.request("PURGE acme keep").starts_with("OK PURGE generation=5 "));
+}
