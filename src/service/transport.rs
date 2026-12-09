@@ -136,6 +136,10 @@ fn response_boundary(line: &str) -> Result<ReplyBoundary> {
             let count = count_field(tokens.next(), "expiry response count", 256)?;
             Ok(ReplyBoundary::Rows(count, "BUCKET "))
         }
+        (Some("OK"), Some("EXPIREFEED")) | (Some("OK"), Some("EXPIREPOLL")) => {
+            let count = count_field(tokens.next(), "expiry event count", MAX_PAGE_REPLY)?;
+            Ok(ReplyBoundary::Rows(count, "EVENT "))
+        }
         (Some("OK"), Some(_)) => Ok(ReplyBoundary::One),
         _ => Err(Error::input("malformed server response header")),
     }

@@ -4,9 +4,9 @@ use crate::recovery::{self, Catalog, Checkpoint, Recovered};
 use crate::time::{Fence, Observation};
 use crate::wal::{Entry, Progress};
 use crate::{
-    Batch, CheckpointInfo, Comparison, DiskReport, Error, ExpirySchedule, Fault, Generation, Key,
-    LogPage, Moment, ReadRow, ReclaimReport, RecoveryReport, Result, SnapshotId, Tenant, TenantUsage,
-    View,
+    Batch, CheckpointInfo, Comparison, DiskReport, Error, ExpiryEvent, ExpiryPage, ExpirySchedule,
+    Fault, Generation, Key, LogPage, Moment, ReadRow, ReclaimReport, RecoveryReport, Result,
+    SnapshotId, Tenant, TenantUsage, View,
 };
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -306,22 +306,156 @@ impl Engine {
         Ok(state.index.expiry_schedule(tenant, window, view))
     }
 
+    // ----- Durable expiry event stream -----
+
+    /// Read one page of genuinely expired events for one tenant whose global
+    /// sequence is strictly greater than `after`. `after == 0` reads from the
+    /// beginning of the durable log. The returned `next` is the cursor for the
+    /// following page. Events are ordered by expiry moment (and sequence).
+    pub fn expiry_feed(
+        &self,
+        tenant: &Tenant,
+        after: u64,
+        limit: usize,
+    ) -> Result<ExpiryPage> {
+        let (view, lsn) = self.cut_coordinate()?;
+        let disk = self.lock_disk()?;
+        disk.expiry_page(tenant, after, limit, view, lsn)
+    }
+
+    /// Cross-tenant expiry page, in global sequence order (administrative
+    /// reads and the offline CLI).
+    pub fn expiry_feed_all(&self, after: u64, limit: usize) -> Result<ExpiryPage> {
+        let (view, lsn) = self.cut_coordinate()?;
+        let disk = self.lock_disk()?;
+        disk.expiry_page_all(after, limit, view, lsn)
+    }
+
+    /// Alias for [`Engine::expiry_feed`].
+    pub fn expiry_events(
+        &self,
+        tenant: &Tenant,
+        after: u64,
+        limit: usize,
+    ) -> Result<ExpiryPage> {
+        self.expiry_feed(tenant, after, limit)
+    }
+
+    /// Stream-style alias for [`Engine::expiry_feed`].
+    pub fn expiry_stream(
+        &self,
+        tenant: &Tenant,
+        after: u64,
+        limit: usize,
+    ) -> Result<ExpiryPage> {
+        self.expiry_feed(tenant, after, limit)
+    }
+
+    /// Fetch one event by its global sequence number.
+    pub fn expiry_event(&self, seq: u64) -> Result<Option<ExpiryEvent>> {
+        let disk = self.lock_disk()?;
+        Ok(disk.expiry_event(seq).cloned())
+    }
+
+    /// Total number of durable expiry events across all tenants.
+    pub fn expiry_event_count(&self) -> Result<u64> {
+        let disk = self.lock_disk()?;
+        Ok(disk.expiry_len())
+    }
+
+    /// Persist the acknowledged cursor for the store-wide default consumer of
+    /// `tenant`. Returns the resulting monotonic cursor.
+    pub fn expiry_ack(&self, tenant: &Tenant, seq: u64) -> Result<u64> {
+        let mut disk = self.lock_disk()?;
+        disk.cursor_ack(crate::expiry::DEFAULT_CONSUMER, tenant.clone(), seq)
+    }
+
+    /// Last acknowledged cursor of the default consumer for `tenant`.
+    pub fn expiry_cursor(&self, tenant: &Tenant) -> Result<u64> {
+        let disk = self.lock_disk()?;
+        Ok(disk.cursor_get(crate::expiry::DEFAULT_CONSUMER, tenant))
+    }
+
+    /// Last acknowledged cursor of a named subscription for `tenant`.
+    pub fn subscription_cursor(&self, name: &str, tenant: &Tenant) -> Result<u64> {
+        crate::expiry::validate_consumer_name(name)?;
+        let disk = self.lock_disk()?;
+        Ok(disk.cursor_get(name, tenant))
+    }
+
+    /// Persist an acknowledgement for a named subscription.
+    pub fn subscription_ack(
+        &self,
+        name: &str,
+        tenant: &Tenant,
+        seq: u64,
+    ) -> Result<u64> {
+        crate::expiry::validate_consumer_name(name)?;
+        let mut disk = self.lock_disk()?;
+        disk.cursor_ack(name, tenant.clone(), seq)
+    }
+
+    /// Read one page from a named subscription's persisted acknowledged
+    /// cursor. The cursor is not advanced until [`Engine::subscription_ack`].
+    pub fn subscription_poll(
+        &self,
+        name: &str,
+        tenant: &Tenant,
+        limit: usize,
+    ) -> Result<ExpiryPage> {
+        crate::expiry::validate_consumer_name(name)?;
+        let (view, lsn) = self.cut_coordinate()?;
+        let disk = self.lock_disk()?;
+        let after = disk.cursor_get(name, tenant);
+        disk.expiry_page(tenant, after, limit, view, lsn)
+    }
+
+    /// All persisted subscription cursors.
+    pub fn expiry_cursors(&self) -> Result<Vec<(String, Tenant, u64)>> {
+        let disk = self.lock_disk()?;
+        Ok(disk.cursor_entries())
+    }
+
+    fn cut_coordinate(&self) -> Result<(View, u64)> {
+        let state = self.read_state()?;
+        Ok((state.view(), state.progress.lsn))
+    }
+
     pub fn advance(&self, observed: Moment) -> Result<View> {
         let mut disk = self.lock_disk()?;
         self.advance_under(&mut disk, observed)
     }
 
     fn advance_under(&self, disk: &mut Catalog, observed: Moment) -> Result<View> {
-        let previous = self.read_state()?.progress;
+        let previous = {
+            let state = self.read_state()?;
+            state.progress
+        };
         let mut fence = Fence::from_durable(previous.moment);
         let observation = fence.observe(observed);
         if let Observation::Held(_) = observation {
             return Ok(fence.view(previous.generation));
         }
         fence.accept_advance(observation.moment())?;
-        let entry = Entry::Clock(fence.durable());
+        let new_moment = fence.durable();
+        let entry = Entry::Clock(new_moment);
         let next = previous.advance(&entry)?;
         disk.append(next.lsn, &entry, self.fault)
+            .map_err(|error| self.mark_uncertain(error))?;
+        // The clock record is durable. Derive the expiry events due in this
+        // exact transition from the index cut before progress is published.
+        // The disk lock serializes commits and compaction, so the index cannot
+        // change underneath this read.
+        let drafts = {
+            let state = self.read_state()?;
+            crate::expiry::due_events(
+                &state.index,
+                previous.moment,
+                new_moment,
+                previous.generation,
+            )
+        };
+        disk.record_expiry(&drafts, next.lsn, new_moment)
             .map_err(|error| self.mark_uncertain(error))?;
         self.write_state()?.progress = next;
         Ok(next.view())

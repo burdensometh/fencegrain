@@ -1,8 +1,8 @@
 use super::token::{escaped, write_value};
 use crate::{
-    CheckpointInfo, Comparison, DiskReport, Error, ExpirySchedule, Generation, LogKind, LogPage,
-    Page, ReadRow, ReclaimReport, RecoveryReport, SegmentInfo, SnapshotId, StoreStatus, TenantUsage,
-    View,
+    CheckpointInfo, Comparison, DiskReport, Error, ExpiryPage, ExpirySchedule, Generation, LogKind,
+    LogPage, Page, ReadRow, ReclaimReport, RecoveryReport, SegmentInfo, SnapshotId, StoreStatus,
+    Tenant, TenantUsage, View,
 };
 use std::io::{self, Write};
 
@@ -14,6 +14,13 @@ pub(in crate::service) enum Reply {
     Page(Page),
     Compared(Comparison),
     Expiry(ExpirySchedule),
+    ExpiryFeed(ExpiryPage),
+    SubscriptionPoll(String, ExpiryPage),
+    ExpiryAck(Tenant, u64),
+    ExpiryCursor(Tenant, u64),
+    SubscriptionOpen(String, Tenant, u64),
+    SubscriptionAck(String, Tenant, u64),
+    SubscriptionCursor(String, Tenant, u64),
     Pinned(SnapshotId, View),
     Released,
     Begun,
@@ -44,6 +51,23 @@ impl Reply {
             Self::Page(page) => write_page(output, page),
             Self::Compared(comparison) => write_comparison(output, comparison),
             Self::Expiry(schedule) => write_expiry(output, schedule),
+            Self::ExpiryFeed(page) => write_expiry_page(output, &page, "EXPIREFEED", None),
+            Self::SubscriptionPoll(name, page) => {
+                write_expiry_page(output, &page, "EXPIREPOLL", Some(name))
+            }
+            Self::ExpiryAck(tenant, seq) => writeln!(output, "OK EXPIRYACK {tenant} {seq}"),
+            Self::ExpiryCursor(tenant, seq) => {
+                writeln!(output, "OK EXPIRYCURSOR {tenant} {seq}")
+            }
+            Self::SubscriptionOpen(name, tenant, seq) => {
+                writeln!(output, "OK EXPIRESUB {name} {tenant} {seq}")
+            }
+            Self::SubscriptionAck(name, tenant, seq) => {
+                writeln!(output, "OK EXPIREACK {name} {tenant} {seq}")
+            }
+            Self::SubscriptionCursor(name, tenant, seq) => {
+                writeln!(output, "OK EXPIRECURSOR {name} {tenant} {seq}")
+            }
             Self::Pinned(id, view) => {
                 writeln!(output, "OK SNAP {} {} {}", id, view.generation, view.moment)
             }
@@ -157,6 +181,55 @@ fn write_expiry<W: Write>(output: &mut W, schedule: &ExpirySchedule) -> io::Resu
     Ok(())
 }
 
+/// Write an expiry event page. The header count is the number of following
+/// `EVENT` records so the line-boundary decoder can frame the reply.
+pub(super) fn write_expiry_page<W: Write>(
+    output: &mut W,
+    page: &ExpiryPage,
+    label: &str,
+    subscription: Option<&str>,
+) -> io::Result<()> {
+    let tenant = page
+        .tenant
+        .as_ref()
+        .map_or_else(|| "all".to_owned(), |tenant| tenant.to_string());
+    write!(
+        output,
+        "OK {label} {} tenant={tenant} after={} next={} time={} generation={} lsn={}",
+        page.events.len(),
+        page.after,
+        page.next,
+        page.view.moment,
+        page.view.generation,
+        page.lsn,
+    )?;
+    if let Some(name) = subscription {
+        write!(output, " subscription={name}")?;
+    }
+    writeln!(output)?;
+    for event in &page.events {
+        write_expiry_event(output, event)?;
+    }
+    Ok(())
+}
+
+pub(super) fn write_expiry_event<W: Write>(output: &mut W, event: &crate::ExpiryEvent) -> io::Result<()> {
+    write!(
+        output,
+        "EVENT {} {} {} {} {} {} {} ",
+        event.seq,
+        event.tenant,
+        event.deadline,
+        event.generation,
+        event.committed_at,
+        event.observed_at,
+        event.lsn,
+    )?;
+    write!(output, "{} ", escaped(event.key.as_str()))?;
+    write_value(output, &event.value)?;
+    output.write_all(b"\n")
+}
+
 fn write_status<W: Write>(output: &mut W, status: &StoreStatus) -> io::Result<()> {
     write!(
         output,
@@ -227,12 +300,14 @@ pub(super) fn write_files<W: Write>(output: &mut W, report: &DiskReport) -> io::
     let count = report.table_files.len() + report.obsolete_files.len() + report.staging_files.len();
     writeln!(
         output,
-        "OK FILES {count} wal={} manifest={} table={} obsolete={} staging={} unmanaged={}",
+        "OK FILES {count} wal={} manifest={} table={} obsolete={} staging={} expiry={} cursors={} unmanaged={}",
         report.wal_bytes,
         report.manifest_bytes,
         report.table_bytes,
         report.obsolete_bytes,
         report.staging_bytes,
+        report.expiry_bytes,
+        report.cursor_bytes,
         report.unmanaged_entries,
     )?;
     for (label, files) in [
@@ -326,9 +401,10 @@ pub(super) fn write_recovery<W: Write>(output: &mut W, report: &RecoveryReport) 
     )?;
     writeln!(
         output,
-        "valid_wal={} observed_wal={} partial={} removed_files={} removed_bytes={} live_bytes={}",
+        "valid_wal={} observed_wal={} partial={} removed_files={} removed_bytes={} live_bytes={} expiry_events={} expiry_recovered={}",
         report.valid_log_bytes, report.observed_log_bytes, report.partial_tail_bytes,
         report.removed_artifacts, report.removed_bytes, report.disk.live_bytes(),
+        report.expiry_events, report.expiry_recovered,
     )
 }
 

@@ -1,8 +1,8 @@
 mod options;
 
 use fencegrain::service::{
-    exchange, run_console, serve, write_disk_report, write_inspected_page, write_inspected_row,
-    write_log_timeline, write_recovery_report,
+    exchange, run_console, serve, write_disk_report, write_expiry_page, write_inspected_page,
+    write_inspected_row, write_log_timeline, write_recovery_report,
 };
 use fencegrain::{Engine, Error, Result};
 use options::{Action, InspectSelection, Usage};
@@ -76,6 +76,35 @@ fn execute(action: Action) -> Result<ExitCode> {
             serve(engine, server, stdout.lock())
         }
         Action::Inspect { root, selection } => inspect(&root, selection, &mut stdout.lock()),
+        Action::Expiry {
+            root,
+            tenant,
+            after,
+            limit,
+            cursors,
+        } => {
+            let engine = Arc::new(Engine::open(root, fencegrain::Options::default())?);
+            let page = match &tenant {
+                Some(tenant) => engine.expiry_feed(tenant, after, limit)?,
+                None => engine.expiry_feed_all(after, limit)?,
+            };
+            let mut output = stdout.lock();
+            let write_failure = |source: io::Error| Error::Io {
+                operation: "write expiry result",
+                path: Path::new("stdout").to_path_buf(),
+                source,
+            };
+            write_expiry_page(&mut output, &page, "EXPIRY", None).map_err(write_failure)?;
+            if cursors {
+                let entries = engine.expiry_cursors()?;
+                writeln!(output, "OK CURSORS {}", entries.len()).map_err(write_failure)?;
+                for (name, tenant, seq) in entries {
+                    writeln!(output, "CURSOR {name} {tenant} {seq}").map_err(write_failure)?;
+                }
+            }
+            output.flush().map_err(write_failure)?;
+            Ok(())
+        }
         Action::Send {
             address,
             timeout,

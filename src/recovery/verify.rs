@@ -21,6 +21,8 @@ pub struct RecoveryReport {
     pub partial_tail_bytes: u64,
     pub removed_artifacts: usize,
     pub removed_bytes: u64,
+    pub expiry_events: u64,
+    pub expiry_recovered: u64,
     pub disk: DiskReport,
 }
 
@@ -55,6 +57,8 @@ impl Verified {
             partial_tail_bytes: scan.map_or(0, |scan| scan.partial_bytes),
             removed_artifacts: 0,
             removed_bytes: 0,
+            expiry_events: 0,
+            expiry_recovered: 0,
             disk: self.disk.clone(),
         }
     }
@@ -102,7 +106,9 @@ fn verify_with_trace(
 }
 
 pub(crate) fn inspect(path: &Path) -> Result<RecoveryReport> {
-    inspect_index(path, |report, _| report)
+    let mut report = inspect_index(path, |report, _| report)?;
+    report.expiry_events = crate::expiry::ExpiryLog::inspect_count(path)?;
+    Ok(report)
 }
 
 pub(crate) fn inspect_index<T>(

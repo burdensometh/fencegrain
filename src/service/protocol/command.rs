@@ -15,6 +15,19 @@ pub(in crate::service) enum Command {
     SnapshotRange(SnapshotId, RangeRequest),
     Compare(SnapshotId, SnapshotId, RangeRequest),
     Expiry(Tenant, String, Moment, u64),
+    /// Stateless cursor pull of actual expiry events.
+    ExpiryFeed(Tenant, u64, usize),
+    /// Persist the default per-tenant acknowledged cursor.
+    ExpiryAck(Tenant, u64),
+    ExpiryCursor(Tenant),
+    /// Open/describe a named tenant subscription.
+    SubscriptionOpen(String, Tenant),
+    /// Page from a named subscription's persisted cursor.
+    SubscriptionPoll(String, Tenant, usize),
+    /// Acknowledge a named subscription position.
+    SubscriptionAck(String, Tenant, u64),
+    /// Read a named subscription's persisted cursor.
+    SubscriptionCursor(String, Tenant),
     Release(SnapshotId),
     Write(Tenant, Mutation),
     Begin(Tenant),
@@ -90,6 +103,26 @@ impl<'a> Arguments<'a> {
             .map_err(|_| Error::input(format!("{field} exceeds the supported range")))
     }
 
+    fn cursor(&mut self, field: &str) -> Result<u64> {
+        match self.next(field)? {
+            "-" => Ok(0),
+            value => {
+                if !value.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return Err(Error::input(format!("{field} must be an unsigned cursor or '-'")));
+                }
+                value
+                    .parse()
+                    .map_err(|_| Error::input(format!("{field} exceeds the supported range")))
+            }
+        }
+    }
+
+    fn name(&mut self, field: &str) -> Result<String> {
+        let name = self.next(field)?;
+        crate::expiry::validate_consumer_name(name)?;
+        Ok(name.to_owned())
+    }
+
     fn finish(mut self, command: Command) -> Result<Command> {
         if self.remaining.next().is_some() {
             return Err(Error::input("too many command arguments"));
@@ -124,6 +157,43 @@ pub(in crate::service) fn parse_command(line: &str) -> Result<Option<Command>> {
         ),
         "EXPIRY" => Command::Expiry(
             args.parse("tenant")?, args.prefix()?, args.parse("through")?, args.unsigned("bucket width")?,
+        ),
+        "EXPIREFEED"
+        | "EXPIRY-FEED"
+        | "EXPIRYFEED"
+        | "EXPIRYEVENT"
+        | "EXPIRY-EVENT"
+        | "EXPIRYEVENTS"
+        | "EXPIRY-EVENTS"
+        | "EXPIRYSTREAM"
+        | "EXPIRY-STREAM"
+        | "EXPIREEVENTS"
+        | "EXPIRE-EVENTS"
+        | "EXPIRESTREAM"
+        | "EXPIRE-STREAM"
+        | "EXPIRE" => Command::ExpiryFeed(
+            args.parse("tenant")?,
+            args.cursor("cursor")?,
+            args.unsigned("event limit")?,
+        ),
+        "EXPIRYACK" => Command::ExpiryAck(args.parse("tenant")?, args.unsigned("ack cursor")?),
+        "EXPIRYCURSOR" => Command::ExpiryCursor(args.parse("tenant")?),
+        "EXPIRESUB" | "EXPIRYSUB" => {
+            Command::SubscriptionOpen(args.name("subscription name")?, args.parse("tenant")?)
+        }
+        "EXPIREPOLL" | "EXPIRYPOLL" => Command::SubscriptionPoll(
+            args.name("subscription name")?,
+            args.parse("tenant")?,
+            args.unsigned("event limit")?,
+        ),
+        "EXPIREACK" | "EXPIRYSUBACK" => Command::SubscriptionAck(
+            args.name("subscription name")?,
+            args.parse("tenant")?,
+            args.unsigned("ack cursor")?,
+        ),
+        "EXPIRECURSOR" | "EXPIRYSUBCURSOR" => Command::SubscriptionCursor(
+            args.name("subscription name")?,
+            args.parse("tenant")?,
         ),
         "DROP" => Command::Release(args.parse("snapshot id")?),
         "PUT" => Command::Write(args.parse("tenant")?, args.put()?),

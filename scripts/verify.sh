@@ -14,3 +14,4 @@ cargo --version
 cargo test --locked --offline --all-targets
 cargo build --locked --offline --bin fencegrain
 sh scripts/blackbox.sh "$target/debug/fencegrain"
+sh scripts/expiry_blackbox.sh "$target/debug/fencegrain"

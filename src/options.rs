@@ -15,11 +15,13 @@ Usage
                        [--segment-bytes N] [--fault POINT]
   fencegrain inspect DIR [--files | --read TENANT KEY | --scan TENANT PREFIX AFTER N
                                   | --timeline AFTER_LSN N]
+  fencegrain expiry DIR [--tenant TENANT] [--after SEQ] [--limit N] [--cursors]
   fencegrain send IP:PORT [--strict] [--timeout SECONDS]
 
 The console and client read one wire command per line on stdin.
 The server binds a loopback address and prints LISTEN with the actual endpoint.
 Inspect verifies an offline directory without repairing it.
+Expiry prints the durable, actually-expired event stream and subscription cursors.
 ";
 
 pub(crate) enum Usage {
@@ -42,6 +44,13 @@ pub(crate) enum Action {
     Inspect {
         root: PathBuf,
         selection: InspectSelection,
+    },
+    Expiry {
+        root: PathBuf,
+        tenant: Option<Tenant>,
+        after: u64,
+        limit: usize,
+        cursors: bool,
     },
     Send {
         address: SocketAddr,
@@ -210,6 +219,38 @@ fn inspection(all: &mut impl Iterator<Item = OsString>) -> Result<InspectSelecti
     Ok(selection)
 }
 
+fn expiry_command(all: &mut impl Iterator<Item = OsString>) -> Result<Action, Error> {
+    let root = directory(all)?;
+    let mut tenant: Option<Tenant> = None;
+    let mut after = 0u64;
+    let mut limit = 64usize;
+    let mut cursors = false;
+    let mut seen = BTreeSet::new();
+    while let Some(flag) = all.next() {
+        let flag = flag.into_string().map_err(|_| input("option requires UTF-8"))?;
+        if !seen.insert(flag.clone()) {
+            return Err(input(format!("duplicate option: {flag}")));
+        }
+        match flag.as_str() {
+            "--tenant" => tenant = Some(next_text(all, "tenant")?.parse()?),
+            "--after" => after = number(all, "after sequence")?,
+            "--limit" => limit = number(all, "event limit")?,
+            "--cursors" => cursors = true,
+            _ => return Err(input(format!("unknown option: {flag}"))),
+        }
+    }
+    if limit == 0 || limit > fencegrain::EXPIRY_FEED_MAX_LIMIT {
+        return Err(input("event limit must be between 1 and 512"));
+    }
+    Ok(Action::Expiry {
+        root,
+        tenant,
+        after,
+        limit,
+        cursors,
+    })
+}
+
 pub(crate) fn parse(mut all: impl Iterator<Item = OsString>) -> Result<Usage, Error> {
     let Some(command) = all.next() else {
         return Ok(Usage::Help);
@@ -249,6 +290,7 @@ pub(crate) fn parse(mut all: impl Iterator<Item = OsString>) -> Result<Usage, Er
             let selection = inspection(&mut all)?;
             Action::Inspect { root, selection }
         }
+        "expiry" | "expire" => expiry_command(&mut all)?,
         "send" => {
             let address = address(&mut all)?;
             let flags = flags(&mut all, Mode::Send)?;

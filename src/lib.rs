@@ -1,6 +1,7 @@
 mod codec;
 mod compact;
 mod error;
+mod expiry;
 mod mvcc;
 mod recovery;
 pub mod service;
@@ -10,6 +11,9 @@ mod wal;
 
 pub use compact::ReclaimReport;
 pub use error::{Error, Result};
+pub use expiry::{ExpiryEvent, ExpiryPage, MAX_EXPIRY_LIMIT as EXPIRY_FEED_MAX_LIMIT};
+/// Alias for [`ExpiryPage`], the page returned by the expiry feed.
+pub use expiry::ExpiryPage as ExpiryFeed;
 pub use mvcc::{
     Batch, Comparison, ExpiryBucket, ExpirySchedule, Key, Mutation, ReadRow, SnapshotId, Tenant,
     TenantUsage, ViewChange, MAX_VALUE_BYTES,

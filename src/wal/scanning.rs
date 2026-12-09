@@ -1,10 +1,65 @@
 use super::entry::{decode_base, decode_entry, Entry, WAL_FORMAT};
 use super::{EventWindow, Progress};
 use crate::codec::FrameRead;
-use crate::{Error, Result};
+use crate::{Error, Generation, Moment, Result};
 use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
+
+/// One durable clock record and the coordinate transition it performed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ClockStep {
+    pub lsn: u64,
+    /// Generation in effect immediately before the clock record.
+    pub generation: Generation,
+    /// Durable time before the advance.
+    pub from: Moment,
+    /// Durable time after the advance.
+    pub to: Moment,
+}
+
+/// Walk a WAL file (base record plus frames) and return every clock transition
+/// in sequence. Used by expiry-log recovery to finish event production for a
+/// clock record whose expiry events were not durably recorded. A torn tail is
+/// accepted as the end (the WAL is repaired before this scan runs); a complete
+/// corrupted frame is reported.
+pub(crate) fn read_clock_steps(path: &Path) -> Result<Vec<ClockStep>> {
+    let file = File::open(path).map_err(|error| Error::io("open WAL", path, error))?;
+    let mut reader = BufReader::new(file);
+    let mut offset = 0;
+    let base = match WAL_FORMAT.read(&mut reader, path, &mut offset)? {
+        FrameRead::Full(frame) => decode_base(frame, path)?,
+        FrameRead::End => return Ok(Vec::new()),
+        FrameRead::Partial => return Err(Error::corrupt(path, 0, "missing complete WAL base")),
+    };
+    let mut current = base;
+    let mut steps = Vec::new();
+    loop {
+        let start = offset;
+        match WAL_FORMAT.read(&mut reader, path, &mut offset)? {
+            FrameRead::Full(frame) => {
+                let (lsn, entry) = decode_entry(frame, path)?;
+                let before = current;
+                let next = current
+                    .advance(&entry)
+                    .map_err(|error| Error::corrupt(path, start, error.to_string()))?;
+                if next.lsn != lsn {
+                    return Err(Error::corrupt(path, start, "discontinuous log sequence"));
+                }
+                if let Entry::Clock(to) = &entry {
+                    steps.push(ClockStep {
+                        lsn,
+                        generation: before.generation,
+                        from: before.moment,
+                        to: *to,
+                    });
+                }
+                current = next;
+            }
+            FrameRead::End | FrameRead::Partial => return Ok(steps),
+        }
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct LogScan {

@@ -62,6 +62,34 @@ impl Session {
                 .engine
                 .expiry_schedule(&tenant, &prefix, through, width)
                 .map(Reply::Expiry),
+            Command::ExpiryFeed(tenant, after, limit) => self
+                .engine
+                .expiry_feed(&tenant, after, limit)
+                .map(Reply::ExpiryFeed),
+            Command::ExpiryAck(tenant, seq) => self
+                .engine
+                .expiry_ack(&tenant, seq)
+                .map(|cursor| Reply::ExpiryAck(tenant, cursor)),
+            Command::ExpiryCursor(tenant) => self
+                .engine
+                .expiry_cursor(&tenant)
+                .map(|cursor| Reply::ExpiryCursor(tenant, cursor)),
+            Command::SubscriptionOpen(name, tenant) => self
+                .engine
+                .subscription_cursor(&name, &tenant)
+                .map(|cursor| Reply::SubscriptionOpen(name, tenant, cursor)),
+            Command::SubscriptionPoll(name, tenant, limit) => self
+                .engine
+                .subscription_poll(&name, &tenant, limit)
+                .map(|page| Reply::SubscriptionPoll(name, page)),
+            Command::SubscriptionAck(name, tenant, seq) => self
+                .engine
+                .subscription_ack(&name, &tenant, seq)
+                .map(|cursor| Reply::SubscriptionAck(name, tenant, cursor)),
+            Command::SubscriptionCursor(name, tenant) => self
+                .engine
+                .subscription_cursor(&name, &tenant)
+                .map(|cursor| Reply::SubscriptionCursor(name, tenant, cursor)),
             Command::Release(id) => {
                 self.check_pin(id)?;
                 self.engine.release(id)?;

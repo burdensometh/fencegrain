@@ -19,4 +19,4 @@ pub(crate) use expiry::ExpiryWindow;
 pub(crate) use index::{History, Index, IndexStats, ScanPage, ScanRange};
 pub(crate) use keys::{decode_identity, encode_identity, MAX_KEY_BYTES};
 pub(crate) use pins::Pins;
-pub(crate) use value::{decode_version, encode_version, Version};
+pub(crate) use value::{decode_version, encode_version, Content, Version};

@@ -42,3 +42,12 @@ pub fn write_log_timeline<W: std::io::Write>(
 ) -> std::io::Result<()> {
     reply::write_timeline(output, page)
 }
+
+pub fn write_expiry_page<W: std::io::Write>(
+    output: &mut W,
+    page: &crate::ExpiryPage,
+    label: &str,
+    subscription: Option<&str>,
+) -> std::io::Result<()> {
+    reply::write_expiry_page(output, page, label, subscription)
+}

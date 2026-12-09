@@ -1,4 +1,5 @@
 use super::files::{remove_optional, sync_dir, LOCK_NAME};
+use crate::expiry::{CURSOR_TEMP_NAME, CURSORS_NAME, EXPIRY_NAME};
 use crate::sst::{Manifest, SegmentId, MANIFEST_NAME, MANIFEST_TEMP_NAME};
 use crate::wal::{WAL_NAME, WAL_TEMP_NAME};
 use crate::{Error, Result};
@@ -19,6 +20,8 @@ pub struct DiskReport {
     pub table_bytes: u64,
     pub obsolete_bytes: u64,
     pub staging_bytes: u64,
+    pub expiry_bytes: u64,
+    pub cursor_bytes: u64,
     pub table_files: Vec<DiskArtifact>,
     pub obsolete_files: Vec<DiskArtifact>,
     pub staging_files: Vec<DiskArtifact>,
@@ -30,6 +33,8 @@ impl DiskReport {
         self.wal_bytes
             .saturating_add(self.manifest_bytes)
             .saturating_add(self.table_bytes)
+            .saturating_add(self.expiry_bytes)
+            .saturating_add(self.cursor_bytes)
     }
 
     pub fn managed_bytes(&self) -> u64 {
@@ -46,6 +51,8 @@ enum Kind {
     Referenced,
     Obsolete,
     Staging,
+    Expiry,
+    Cursors,
     Other,
 }
 
@@ -54,7 +61,9 @@ fn classify(file: &str, references: &BTreeSet<SegmentId>) -> Kind {
         LOCK_NAME => Kind::Lock,
         MANIFEST_NAME => Kind::Manifest,
         WAL_NAME => Kind::Wal,
-        MANIFEST_TEMP_NAME | WAL_TEMP_NAME => Kind::Staging,
+        EXPIRY_NAME => Kind::Expiry,
+        CURSORS_NAME => Kind::Cursors,
+        MANIFEST_TEMP_NAME | WAL_TEMP_NAME | CURSOR_TEMP_NAME => Kind::Staging,
         _ => match SegmentId::from_file_name(file) {
             Some((_, true)) => Kind::Staging,
             Some((id, false)) if references.contains(&id) => Kind::Referenced,
@@ -102,6 +111,8 @@ pub(super) fn inventory(root: &Path, manifest: &Manifest) -> Result<DiskReport> 
             Kind::Lock => {}
             Kind::Manifest => report.manifest_bytes = bytes,
             Kind::Wal => report.wal_bytes = bytes,
+            Kind::Expiry => report.expiry_bytes = bytes,
+            Kind::Cursors => report.cursor_bytes = bytes,
             Kind::Referenced => {
                 add_bytes(&mut report.table_bytes, bytes)?;
                 report.table_files.push(artifact());
