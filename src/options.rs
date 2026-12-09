@@ -14,12 +14,16 @@ Usage
   fencegrain serve DIR [--bind IP:PORT] [--max-clients N] [--timeout SECONDS]
                        [--segment-bytes N] [--fault POINT]
   fencegrain inspect DIR [--files | --read TENANT KEY | --scan TENANT PREFIX AFTER N
-                                  | --timeline AFTER_LSN N]
+                                  | --timeline AFTER_LSN N | --repair-plan]
+  fencegrain repair DIR [--review | --confirm STAMP | --open]
   fencegrain send IP:PORT [--strict] [--timeout SECONDS]
 
 The console and client read one wire command per line on stdin.
 The server binds a loopback address and prints LISTEN with the actual endpoint.
 Inspect verifies an offline directory without repairing it.
+Repair reviews or confirms trimming an incomplete WAL tail offline: --review
+prints a plan without touching disk, --confirm applies the reviewed STAMP, and
+--open starts a store after the tail has been trimmed.
 ";
 
 pub(crate) enum Usage {
@@ -43,11 +47,21 @@ pub(crate) enum Action {
         root: PathBuf,
         selection: InspectSelection,
     },
+    Repair {
+        root: PathBuf,
+        selection: RepairSelection,
+    },
     Send {
         address: SocketAddr,
         timeout: Duration,
         strict: bool,
     },
+}
+
+pub(crate) enum RepairSelection {
+    Review,
+    Confirm(u64),
+    Open,
 }
 
 pub(crate) enum InspectSelection {
@@ -67,6 +81,7 @@ pub(crate) enum InspectSelection {
         after: u64,
         limit: usize,
     },
+    RepairPlan,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -173,6 +188,20 @@ fn no_more(all: &mut impl Iterator<Item = OsString>) -> Result<(), Error> {
     Ok(())
 }
 
+fn repair_selection(all: &mut impl Iterator<Item = OsString>) -> Result<RepairSelection, Error> {
+    let Some(option) = all.next() else {
+        return Ok(RepairSelection::Review);
+    };
+    let selection = match option.to_str() {
+        Some("--review") => RepairSelection::Review,
+        Some("--confirm") => RepairSelection::Confirm(number(all, "plan stamp")?),
+        Some("--open") => RepairSelection::Open,
+        _ => return Err(input("invalid repair option")),
+    };
+    no_more(all)?;
+    Ok(selection)
+}
+
 fn inspection(all: &mut impl Iterator<Item = OsString>) -> Result<InspectSelection, Error> {
     let Some(option) = all.next() else {
         return Ok(InspectSelection::Report);
@@ -204,6 +233,7 @@ fn inspection(all: &mut impl Iterator<Item = OsString>) -> Result<InspectSelecti
             after: number(all, "last sequence number")?,
             limit: number(all, "record limit")?,
         },
+        Some("--repair-plan") => InspectSelection::RepairPlan,
         _ => return Err(input("invalid inspection option")),
     };
     no_more(all)?;
@@ -248,6 +278,11 @@ pub(crate) fn parse(mut all: impl Iterator<Item = OsString>) -> Result<Usage, Er
             let root = directory(&mut all)?;
             let selection = inspection(&mut all)?;
             Action::Inspect { root, selection }
+        }
+        "repair" => {
+            let root = directory(&mut all)?;
+            let selection = repair_selection(&mut all)?;
+            Action::Repair { root, selection }
         }
         "send" => {
             let address = address(&mut all)?;

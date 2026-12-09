@@ -1,10 +1,33 @@
 use super::entry::{decode_base, decode_entry, Entry, WAL_FORMAT};
 use super::{EventWindow, Progress};
 use crate::codec::FrameRead;
-use crate::{Error, Result};
+use crate::{Error, Generation, Moment, Result, Tenant};
 use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
+
+/// Shape of the physical WAL suffix that follows the last complete frame.
+///
+/// `FrameRead::Partial` is only ever returned for a strict prefix of the next
+/// frame (short header, short payload or short trailer), so `HalfFrame` is an
+/// interrupted write that a confirmed repair may trim. A complete frame whose
+/// checksum is wrong, or trailing bytes that do not begin with the frame magic,
+/// surface as `Error::Corrupt` instead and are never treated as a half write.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TailShape {
+    Clean,
+    HalfFrame,
+}
+
+/// Summary of the last committed batch still present in the valid prefix.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct LastBatch {
+    pub(crate) lsn: u64,
+    pub(crate) generation: Generation,
+    pub(crate) time: Moment,
+    pub(crate) tenant: Tenant,
+    pub(crate) mutations: usize,
+}
 
 #[derive(Debug)]
 pub(crate) struct LogScan {
@@ -15,6 +38,8 @@ pub(crate) struct LogScan {
     pub(crate) valid_bytes: u64,
     pub(crate) physical_bytes: u64,
     pub(crate) partial_bytes: u64,
+    pub(crate) last_batch: Option<LastBatch>,
+    pub(crate) tail_shape: TailShape,
 }
 
 struct Cursor {
@@ -24,6 +49,7 @@ struct Cursor {
     covered_records: u64,
     replayed_transactions: u64,
     replayed_clocks: u64,
+    last_batch: Option<LastBatch>,
 }
 
 impl Cursor {
@@ -45,6 +71,7 @@ impl Cursor {
             covered_records: 0,
             replayed_transactions: 0,
             replayed_clocks: 0,
+            last_batch: None,
         })
     }
 
@@ -72,6 +99,16 @@ impl Cursor {
         if let Some(trace) = trace {
             trace.observe(next, &entry, start, end, covered);
         }
+        let batch = match &entry {
+            Entry::Transaction(commit) => Some(LastBatch {
+                lsn: next.lsn,
+                generation: commit.generation,
+                time: commit.time,
+                tenant: commit.tenant().clone(),
+                mutations: commit.len(),
+            }),
+            Entry::Clock(_) => None,
+        };
 
         if covered {
             self.covered_records += 1;
@@ -88,6 +125,9 @@ impl Cursor {
             }
             replay(entry);
         }
+        if let Some(batch) = batch {
+            self.last_batch = Some(batch);
+        }
         self.current = next;
         Ok(())
     }
@@ -97,11 +137,12 @@ impl Cursor {
         path: &Path,
         valid_bytes: u64,
         physical_bytes: u64,
-        partial: bool,
+        shape: TailShape,
     ) -> Result<LogScan> {
         if !self.reached_checkpoint {
             return Err(Error::corrupt(path, valid_bytes, "WAL ends before manifest coordinate"));
         }
+        let partial = shape != TailShape::Clean;
         if physical_bytes < valid_bytes || (!partial && physical_bytes != valid_bytes) {
             return Err(Error::corrupt(path, valid_bytes, "WAL size changed during verification"));
         }
@@ -113,6 +154,8 @@ impl Cursor {
             valid_bytes,
             physical_bytes,
             partial_bytes: physical_bytes - valid_bytes,
+            last_batch: self.last_batch,
+            tail_shape: shape,
         })
     }
 }
@@ -145,8 +188,10 @@ where
                 let (lsn, entry) = decode_entry(frame, path)?;
                 cursor.visit(path, start, offset, lsn, entry, trace, &mut replay)?;
             }
-            FrameRead::End => return cursor.report(path, offset, physical_bytes, false),
-            FrameRead::Partial => return cursor.report(path, offset, physical_bytes, true),
+            FrameRead::End => return cursor.report(path, offset, physical_bytes, TailShape::Clean),
+            FrameRead::Partial => {
+                return cursor.report(path, start, physical_bytes, TailShape::HalfFrame)
+            }
         }
     }
 }

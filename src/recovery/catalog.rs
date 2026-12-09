@@ -30,10 +30,23 @@ pub(crate) struct Catalog {
 impl Catalog {
     pub(crate) fn open(path: &Path, segment_target: usize) -> Result<Recovered> {
         let root = RootLock::acquire(path, true)?;
+        Self::open_locked(root, segment_target, true)
+    }
+
+    /// Open under an already-acquired exclusive lock.
+    ///
+    /// When `trim_half_frame` is true an incomplete suffix that has already been
+    /// confirmed (or is the ordinary startup path) is trimmed; otherwise a
+    /// remaining partial suffix is refused.
+    pub(crate) fn open_locked(
+        root: RootLock,
+        segment_target: usize,
+        trim_half_frame: bool,
+    ) -> Result<Recovered> {
         let mut verified = verify(root.path(), true)?;
         let progress = verified.final_progress();
         let log = match &verified.log_scan {
-            Some(scan) => Log::open_repaired(root.path().join(WAL_NAME), scan)?,
+            Some(scan) => Log::open_repaired(root.path().join(WAL_NAME), scan, trim_half_frame)?,
             None => Log::initialize(root.path(), progress)?,
         };
         let (count, bytes) = clear_abandoned(root.path(), &verified.disk)?;

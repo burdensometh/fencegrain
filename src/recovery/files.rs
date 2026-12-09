@@ -34,8 +34,18 @@ pub(crate) struct RootLock {
     path: PathBuf,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LockMode {
+    Shared,
+    Exclusive,
+}
+
 impl RootLock {
     pub(crate) fn acquire(path: &Path, initialize: bool) -> Result<Self> {
+        Self::acquire_with(path, initialize, LockMode::Exclusive)
+    }
+
+    pub(crate) fn acquire_with(path: &Path, initialize: bool, mode: LockMode) -> Result<Self> {
         if initialize {
             fs::create_dir_all(path)
                 .map_err(|error| Error::io("create data directory", path, error))?;
@@ -58,7 +68,11 @@ impl RootLock {
         let file = options
             .open(&lock_path)
             .map_err(|error| Error::io("open lock directory entry", &lock_path, error))?;
-        match file.try_lock() {
+        let attempt = match mode {
+            LockMode::Shared => file.try_lock_shared(),
+            LockMode::Exclusive => file.try_lock(),
+        };
+        match attempt {
             Ok(()) => Ok(Self {
                 _file: file,
                 path: root,

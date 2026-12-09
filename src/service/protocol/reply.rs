@@ -1,8 +1,8 @@
 use super::token::{escaped, write_value};
 use crate::{
     CheckpointInfo, Comparison, DiskReport, Error, ExpirySchedule, Generation, LogKind, LogPage,
-    Page, ReadRow, ReclaimReport, RecoveryReport, SegmentInfo, SnapshotId, StoreStatus, TenantUsage,
-    View,
+    Page, ReadRow, ReclaimReport, RecoveryReport, RepairOutcome, RepairPlan, SegmentInfo,
+    SnapshotId, StoreStatus, TenantUsage, View,
 };
 use std::io::{self, Write};
 
@@ -331,6 +331,55 @@ pub(super) fn write_recovery<W: Write>(output: &mut W, report: &RecoveryReport) 
         report.removed_artifacts, report.removed_bytes, report.disk.live_bytes(),
     )
 }
+
+pub(super) fn write_repair_plan<W: Write>(output: &mut W, plan: &RepairPlan) -> io::Result<()> {
+    let shape = if plan.trim_is_half_frame {
+        "half-frame"
+    } else {
+        "clean"
+    };
+    write!(
+        output,
+        "OK REPAIR PLAN shape={} discard={} observed_wal={} keep_wal={} ",
+        shape, plan.discard_bytes, plan.observed_bytes, plan.keep_bytes,
+    )?;
+    write!(
+        output,
+        "keep_lsn={} keep_generation={} keep_time={} checkpoint_epoch={} checkpoint_lsn={} ",
+        plan.keep_lsn, plan.keep_view.generation, plan.keep_view.moment, plan.checkpoint_epoch,
+        plan.checkpoint_lsn,
+    )?;
+    writeln!(output, "stamp={}", plan.stamp)?;
+    if let Some(batch) = &plan.keep_batch {
+        writeln!(
+            output,
+            "BATCH lsn={} generation={} time={} tenant={} mutations={}",
+            batch.lsn, batch.generation, batch.time, batch.tenant, batch.mutations,
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) fn write_repair_result<W: Write>(
+    output: &mut W,
+    outcome: &RepairOutcome,
+) -> io::Result<()> {
+    write!(
+        output,
+        "OK REPAIR CONFIRMED trimmed={} stamp={} keep_lsn={} keep_generation={} keep_time={} ",
+        outcome.trimmed as u8,
+        outcome.plan.stamp,
+        outcome.plan.keep_lsn,
+        outcome.plan.keep_view.generation,
+        outcome.plan.keep_view.moment,
+    )?;
+    writeln!(
+        output,
+        "discard={} keep_wal={}",
+        outcome.plan.discard_bytes, outcome.plan.keep_bytes,
+    )
+}
+
 
 pub(in crate::service) fn write_error<W: Write>(output: &mut W, error: &Error) -> io::Result<()> {
     let detail: String = error

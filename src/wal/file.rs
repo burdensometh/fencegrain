@@ -1,5 +1,5 @@
 use super::entry::{encode_base, encode_entry, Entry, WAL_NAME, WAL_TEMP_NAME};
-use super::{LogScan, Progress};
+use super::{LogScan, Progress, TailShape};
 use crate::recovery::files::{is_regular, remove_optional, sync_dir};
 use crate::{Error, Fault, Result};
 use std::fs::{self, File, OpenOptions};
@@ -21,12 +21,23 @@ impl Log {
         Self::install(root, progress)
     }
 
-    pub(crate) fn open_repaired(path: PathBuf, scan: &LogScan) -> Result<Self> {
+    pub(crate) fn open_repaired(
+        path: PathBuf,
+        scan: &LogScan,
+        trim_half_frame: bool,
+    ) -> Result<Self> {
         let file = OpenOptions::new()
             .append(true)
             .open(&path)
             .map_err(|error| Error::io("open WAL for append", &path, error))?;
         if scan.partial_bytes != 0 {
+            if !trim_half_frame || scan.tail_shape != TailShape::HalfFrame {
+                return Err(Error::corrupt(
+                    &path,
+                    scan.valid_bytes,
+                    "WAL has an incomplete tail that was not approved for repair",
+                ));
+            }
             file.set_len(scan.valid_bytes)
                 .map_err(|error| Error::io("trim short WAL tail", &path, error))?;
             file.sync_all()

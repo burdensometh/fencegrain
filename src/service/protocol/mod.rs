@@ -42,3 +42,21 @@ pub fn write_log_timeline<W: std::io::Write>(
 ) -> std::io::Result<()> {
     reply::write_timeline(output, page)
 }
+
+/// Multi-line review of the WAL suffix: the plan header followed by a BATCH
+/// line when a retained committed batch exists.
+pub fn write_repair_plan<W: std::io::Write>(
+    output: &mut W,
+    report: &crate::RecoveryReport,
+    plan: &crate::RepairPlan,
+) -> std::io::Result<()> {
+    reply::write_recovery(output, report)?;
+    reply::write_repair_plan(output, plan)
+}
+
+pub fn write_repair_result<W: std::io::Write>(
+    output: &mut W,
+    outcome: &crate::RepairOutcome,
+) -> std::io::Result<()> {
+    reply::write_repair_result(output, outcome)
+}

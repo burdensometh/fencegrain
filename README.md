@@ -10,6 +10,7 @@ The baseline targets Linux and Rust 1.91 or later. It uses the Rust standard lib
 cargo build --locked --offline
 target/debug/fencegrain console ./data --strict < fixtures/workflow.fgscript
 target/debug/fencegrain inspect ./data --files
+target/debug/fencegrain repair ./data --review
 ```
 
 A server has one durable writer and serves independent TCP sessions. By default it announces a dynamically assigned loopback endpoint. Use an independent data directory for each instance.
@@ -53,12 +54,27 @@ The root contains `lock.fg`, `manifest.fg`, `wal.fg`, and independently checksum
 
 Compaction uses the current cut and all live pins while deciding which versions and shadow records to keep. It rewrites and publishes those records, then removes old managed artifacts. The report counts physical file lengths. The deferred release of a long pin can make its old bytes reclaimable in a subsequent compaction. Readers may operate against the last published in-memory state during disk persistence. Writes and checkpoint publication are serialized.
 
-`inspect DIR` verifies an offline store under its directory lock without trimming or deleting. `--files` includes sizes and categories. `--read TENANT KEY` and `--scan TENANT PREFIX AFTER N` show what would be visible at the recovered cut. `--timeline AFTER_LSN N` pages through available WAL events with their raw byte spans and replay status. Timeline history is limited to the current WAL file. For inspect selectors, keys are raw UTF-8 command-line arguments.
+`inspect DIR` verifies an offline store under its directory lock without trimming or deleting. `--files` includes sizes and categories. `--read TENANT KEY` and `--scan TENANT PREFIX AFTER N` show what would be visible at the recovered cut. `--timeline AFTER_LSN N` pages through available WAL events with their raw byte spans and replay status. Timeline history is limited to the current WAL file. For inspect selectors, keys are raw UTF-8 command-line arguments. `--repair-plan` presents the same review as `repair --review`.
+
+## Reviewing and confirming a tail repair
+
+A damaged instance is reviewed offline before anything is cut. The review takes the shared directory lock, scans the WAL exactly as a recovery open does, and reports what a repair would discard without writing, renaming or deleting any file.
+
+```sh
+target/debug/fencegrain repair ./data --review
+target/debug/fencegrain repair ./data --confirm STAMP
+target/debug/fencegrain repair ./data --open
+```
+
+`repair DIR` (no option) is the same as `--review`. It prints `OK REPAIR PLAN` with `shape=clean` or `shape=half-frame`, the discarded and retained byte counts, the retained coordinate, and a `stamp` fingerprint of the durable state the plan was computed from. When the valid prefix ends in a committed batch, a following `BATCH` line names its LSN, generation, time, tenant and mutation count. A healthy store reports `shape=clean discard=0`.
+
+`--confirm STAMP` reacquires the exclusive lock, rescans, and only trims when the freshly computed stamp equals `STAMP`. If another process advanced the clock, committed or flushed after the review, the stamp differs, the plan is stale, and the command fails with `CONFLICT` without touching disk; a new review is required. Confirming the same unchanged half-written tail again, or after it has already been trimmed, succeeds and reports `trimmed=0`. `--open` starts a store after a confirmed repair and refuses any remaining incomplete suffix instead of trimming it.
+
+Only a suffix that is a strict prefix of the next frame is a half-write eligible for trimming. A complete frame with a bad checksum, or bytes that no longer begin with the frame magic, is reported as `CORRUPT` by both review and confirm and is never cut. A normal `console` or `serve` open trims a half-written tail on startup as before; use the review flow when the tail must be inspected first.
 
 ## Process faults and baseline verification
 
 Run `console DIR --fault POINT` in a dedicated fixture directory. A fault synchronizes the intended artifact and exits before the ordinary response.
-
 | Point | Exit | Durable condition |
 | --- | --- | --- |
 | wal-partial | 81 | A prefix of the next WAL frame |

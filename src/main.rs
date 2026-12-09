@@ -2,10 +2,10 @@ mod options;
 
 use fencegrain::service::{
     exchange, run_console, serve, write_disk_report, write_inspected_page, write_inspected_row,
-    write_log_timeline, write_recovery_report,
+    write_log_timeline, write_recovery_report, write_repair_plan, write_repair_result,
 };
 use fencegrain::{Engine, Error, Result};
-use options::{Action, InspectSelection, Usage};
+use options::{Action, InspectSelection, RepairSelection, Usage};
 use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
@@ -45,7 +45,42 @@ fn inspect(root: &Path, selection: InspectSelection, output: &mut impl Write) ->
             write_recovery_report(output, &report).map_err(output_error)?;
             write_log_timeline(output, &page)
         }
+        InspectSelection::RepairPlan => {
+            let (report, plan) = Engine::repair_plan(root)?;
+            write_repair_plan(output, &report, &plan)
+        }
     }.map_err(output_error)?;
+    output.flush().map_err(output_error)
+}
+
+fn repair(
+    root: &Path,
+    selection: RepairSelection,
+    output: &mut impl Write,
+) -> Result<()> {
+    fn output_error(source: io::Error) -> Error {
+        Error::Io {
+            operation: "write repair result",
+            path: Path::new("stdout").to_path_buf(),
+            source,
+        }
+    }
+
+    match selection {
+        RepairSelection::Review => {
+            let (report, plan) = Engine::repair_plan(root)?;
+            write_repair_plan(output, &report, &plan)
+        }
+        RepairSelection::Confirm(stamp) => {
+            let outcome = Engine::repair(root, stamp)?;
+            write_repair_result(output, &outcome)
+        }
+        RepairSelection::Open => {
+            let store = Engine::open_after_repair(root, Default::default())?;
+            write_recovery_report(output, store.startup_report())
+        }
+    }
+    .map_err(output_error)?;
     output.flush().map_err(output_error)
 }
 
@@ -76,6 +111,7 @@ fn execute(action: Action) -> Result<ExitCode> {
             serve(engine, server, stdout.lock())
         }
         Action::Inspect { root, selection } => inspect(&root, selection, &mut stdout.lock()),
+        Action::Repair { root, selection } => repair(&root, selection, &mut stdout.lock()),
         Action::Send {
             address,
             timeout,

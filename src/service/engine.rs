@@ -5,8 +5,8 @@ use crate::time::{Fence, Observation};
 use crate::wal::{Entry, Progress};
 use crate::{
     Batch, CheckpointInfo, Comparison, DiskReport, Error, ExpirySchedule, Fault, Generation, Key,
-    LogPage, Moment, ReadRow, ReclaimReport, RecoveryReport, Result, SnapshotId, Tenant, TenantUsage,
-    View,
+    LogPage, Moment, ReadRow, ReclaimReport, RecoveryReport, RepairOutcome, RepairPlan, Result,
+    SnapshotId, Tenant, TenantUsage, View,
 };
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -164,6 +164,44 @@ impl Engine {
         limit: usize,
     ) -> Result<(RecoveryReport, LogPage)> {
         recovery::inspect_timeline(path.as_ref(), after, limit)
+    }
+
+    /// Read-only review of the WAL suffix a repair would discard.
+    ///
+    /// The shared directory lock is held only while scanning, and nothing is
+    /// written, renamed or deleted. The returned plan carries the stamp that a
+    /// later confirmation must present.
+    pub fn repair_plan(path: impl AsRef<Path>) -> Result<(RecoveryReport, RepairPlan)> {
+        recovery::review_plan(path.as_ref())
+    }
+
+    /// Confirm a reviewed plan. Fails with `Conflict` if the durable clock,
+    /// commits or flush advanced since the plan was reviewed.
+    pub fn repair(path: impl AsRef<Path>, stamp: u64) -> Result<RepairOutcome> {
+        recovery::confirm(path.as_ref(), stamp)
+    }
+
+    /// Open a store after a confirmed repair. A remaining incomplete suffix is
+    /// refused rather than silently trimmed.
+    pub fn open_after_repair(path: impl AsRef<Path>, options: Options) -> Result<Self> {
+        options.validate()?;
+        let Recovered {
+            catalog,
+            index,
+            report,
+            progress,
+        } = recovery::open_after_repair(path.as_ref(), options.segment_target_bytes)?;
+        Ok(Self {
+            disk: Mutex::new(catalog),
+            state: RwLock::new(State {
+                index,
+                pins: Pins::default(),
+                progress,
+                unavailable: false,
+            }),
+            startup: report,
+            fault: options.fault,
+        })
     }
 
     pub fn startup_report(&self) -> &RecoveryReport {
